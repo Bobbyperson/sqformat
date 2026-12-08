@@ -184,7 +184,8 @@ CLI once a starting directory is selected.
 
 The LSP applies `[lint]` selection per source file from the nearest config.
 `select` replaces the defaults, `extend-select` adds rule IDs, and `extend-ignore`
-removes them. `ALL` selects every current and future rule. A named `configFile`
+removes them. `ALL` selects every current and future rule. `known-signals` lists
+signals registered outside the workspace for `unregistered-signal`. A named `configFile`
 applies to every indexed file.
 The `advisoryLints` initialization option still enables all advisory rules, except
 those named by `extend-ignore`.

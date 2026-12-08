@@ -19,7 +19,7 @@ use tower_lsp_server::{Client, LanguageServer, LspService, Server};
 
 mod workspace;
 
-use workspace::{IndexedFile, ResolvedType, WorkspaceIndex};
+use workspace::{DiagnosticTables, IndexedFile, LintConfigs, ResolvedType, WorkspaceIndex};
 
 /// Workspace checks can cascade when a declaration is incomplete while the user is typing.
 const MAX_WORKSPACE_DIAGNOSTICS: usize = 500;
@@ -28,6 +28,7 @@ const WORKSPACE_DIAGNOSTIC_DEBOUNCE: Duration = Duration::from_millis(300);
 
 #[derive(Debug)]
 struct Document {
+    analysis_limited: bool,
     text: String,
     symbols: Vec<OwnedDocumentSymbol>,
     semantic: SemanticDocument,
@@ -38,10 +39,20 @@ struct Document {
     version: i32,
 }
 
+#[derive(Debug, Default)]
+struct DocumentGeneration {
+    serial: u64,
+    pending: bool,
+    version: i32,
+}
+
 #[derive(Debug)]
 struct Backend {
     client: Client,
-    documents: Arc<RwLock<HashMap<Uri, Document>>>,
+    documents: Arc<RwLock<HashMap<Uri, Arc<Document>>>>,
+    document_generations: std::sync::Mutex<HashMap<Uri, DocumentGeneration>>,
+    document_ready: tokio::sync::Notify,
+    pending_file_updates: AtomicU64,
     workspace: Arc<RwLock<WorkspaceIndex>>,
     published_lint_files: Arc<RwLock<HashSet<Uri>>>,
     provide_formatting: AtomicBool,
@@ -52,6 +63,9 @@ struct Backend {
     workspace_diagnostic_generation: Arc<AtomicU64>,
     workspace_diagnostics_running: Arc<AtomicBool>,
     diagnostic_publication: Arc<tokio::sync::Mutex<()>>,
+    /// Config problems already logged, so a broken config is reported once rather than on every
+    /// diagnostic pass. Cleared when a config file changes.
+    logged_config_messages: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -89,6 +103,9 @@ impl Backend {
         Self {
             client,
             documents: Arc::new(RwLock::new(HashMap::new())),
+            document_generations: std::sync::Mutex::new(HashMap::new()),
+            document_ready: tokio::sync::Notify::new(),
+            pending_file_updates: AtomicU64::new(0),
             workspace: Arc::new(RwLock::new(WorkspaceIndex::default())),
             published_lint_files: Arc::new(RwLock::new(HashSet::new())),
             provide_formatting: AtomicBool::new(true),
@@ -98,12 +115,32 @@ impl Backend {
             workspace_diagnostic_generation: Arc::new(AtomicU64::new(0)),
             workspace_diagnostics_running: Arc::new(AtomicBool::new(false)),
             diagnostic_publication: Arc::new(tokio::sync::Mutex::new(())),
+            logged_config_messages: Arc::new(std::sync::Mutex::new(HashSet::new())),
+        }
+    }
+
+    async fn log_config_messages(
+        client: &Client,
+        logged: &std::sync::Mutex<HashSet<String>>,
+        messages: Vec<String>,
+    ) {
+        let new_messages = {
+            let mut logged = logged.lock().expect("config message lock poisoned");
+            messages
+                .into_iter()
+                .filter(|message| logged.insert(message.clone()))
+                .collect::<Vec<_>>()
+        };
+        for message in new_messages {
+            client.log_message(MessageType::WARNING, message).await;
         }
     }
 
     /// Syntax and per-document checks, plus the checks that need the workspace index.
+    #[allow(clippy::too_many_arguments)]
     fn diagnostics(
         workspace: &WorkspaceIndex,
+        tables: &DiagnosticTables<'_>,
         uri: &Uri,
         text: &str,
         semantic: &SemanticDocument,
@@ -114,7 +151,7 @@ impl Backend {
         let mut diagnostics = local_diagnostics.to_vec();
         diagnostics.extend(
             workspace
-                .semantic_diagnostics(uri, text, semantic, lint_options)
+                .semantic_diagnostics(tables, uri, text, semantic, lint_options)
                 .into_iter()
                 .take(MAX_WORKSPACE_DIAGNOSTICS),
         );
@@ -128,23 +165,42 @@ impl Backend {
             .read()
             .expect("config lock poisoned")
             .clone();
-        let publications = {
-            let documents = self.documents.read().expect("document lock poisoned");
-            let workspace = self.workspace.read().expect("workspace lock poisoned");
-            documents
+        let documents = self
+            .documents
+            .read()
+            .expect("document lock poisoned")
+            .clone();
+        if documents.is_empty() {
+            return;
+        }
+        let workspace = self
+            .workspace
+            .read()
+            .expect("workspace lock poisoned")
+            .clone();
+        let generation = self.workspace_diagnostic_generation.load(Ordering::Acquire);
+        let advisory_lints = self.advisory_lints.load(Ordering::Relaxed);
+        let (publications, messages) = tokio::task::spawn_blocking(move || {
+            let mut configs = LintConfigs::default();
+            // Built once here rather than per document; each is a pass over the whole workspace.
+            let tables = workspace.diagnostic_tables();
+            let publications = documents
                 .iter()
                 .map(|(uri, document)| {
                     let lint_options = workspace.lint_options(
                         uri,
-                        self.advisory_lints.load(Ordering::Relaxed),
+                        advisory_lints,
                         config_file.as_deref(),
+                        &mut configs,
                     );
-                    let lint_diagnostics = workspace.lint_diagnostics(uri, lint_options.clone());
+                    let lint_diagnostics =
+                        workspace.lint_diagnostics(&tables, uri, lint_options.clone());
                     let diagnostics = if workspace.is_api_file(uri) {
                         Vec::new()
                     } else {
                         Self::diagnostics(
                             &workspace,
+                            &tables,
                             uri,
                             &document.text,
                             &document.semantic,
@@ -155,10 +211,27 @@ impl Backend {
                     };
                     (uri.clone(), diagnostics, Some(document.version))
                 })
-                .collect::<Vec<_>>()
-        };
+                .collect::<Vec<_>>();
+            (publications, configs.messages)
+        })
+        .await
+        .expect("open diagnostics task panicked");
+        Self::log_config_messages(&self.client, &self.logged_config_messages, messages).await;
         for (uri, diagnostics, version) in publications {
             let _publication = self.diagnostic_publication.lock().await;
+            if self.workspace_diagnostic_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if self
+                .documents
+                .read()
+                .expect("document lock poisoned")
+                .get(&uri)
+                .map(|document| document.version)
+                != version
+            {
+                continue;
+            }
             self.client
                 .publish_diagnostics(uri, diagnostics, version)
                 .await;
@@ -182,6 +255,7 @@ impl Backend {
         let generation = Arc::clone(&self.workspace_diagnostic_generation);
         let running = Arc::clone(&self.workspace_diagnostics_running);
         let diagnostic_publication = Arc::clone(&self.diagnostic_publication);
+        let logged_config_messages = Arc::clone(&self.logged_config_messages);
         let advisory_lints = self.advisory_lints.load(Ordering::Relaxed);
         let config_file = self
             .config_file
@@ -206,15 +280,19 @@ impl Backend {
                 let workspace_snapshot = workspace.read().expect("workspace lock poisoned").clone();
                 let diagnostic_open_files = open_files.clone();
                 let diagnostic_config_file = config_file.clone();
-                let mut publications = tokio::task::spawn_blocking(move || {
-                    workspace_snapshot.lint_diagnostic_publications(
+                let (mut publications, config_messages) = tokio::task::spawn_blocking(move || {
+                    let mut configs = LintConfigs::default();
+                    let publications = workspace_snapshot.lint_diagnostic_publications(
                         advisory_lints,
                         diagnostic_config_file.as_deref(),
                         &diagnostic_open_files,
-                    )
+                        &mut configs,
+                    );
+                    (publications, configs.messages)
                 })
                 .await
                 .expect("workspace diagnostics task panicked");
+                Self::log_config_messages(&client, &logged_config_messages, config_messages).await;
 
                 if generation.load(Ordering::Acquire) == requested_generation {
                     let current_lint_files = publications
@@ -313,18 +391,169 @@ impl Backend {
         self.workspace
             .write()
             .expect("workspace lock poisoned")
-            .insert(
+            .insert_open_document(
                 uri,
                 IndexedFile::new(text.to_string(), symbols, semantic, lint),
             );
     }
 
-    fn reload_disk_document(&self, uri: &Uri) {
-        let indexed = IndexedFile::read(uri);
-        let mut workspace = self.workspace.write().expect("workspace lock poisoned");
-        match indexed {
-            Some(indexed) => workspace.insert(uri.clone(), indexed),
-            None => workspace.remove(uri),
+    /// Rescans the workspace folders on a blocking thread, after `update` adjusts them. The scan
+    /// works on a snapshot so requests keep being answered meanwhile; open documents then replace
+    /// their disk copies, since the editor's text is newer. Returns the number of files scanned.
+    async fn rescan_workspace(
+        &self,
+        update: impl FnOnce(&mut WorkspaceIndex) + Send + 'static,
+    ) -> usize {
+        update(&mut self.workspace.write().expect("workspace lock poisoned"));
+        self.refresh_workspace(true).await
+    }
+
+    async fn refresh_workspace(&self, scan_files: bool) -> usize {
+        loop {
+            let mut snapshot = self
+                .workspace
+                .read()
+                .expect("workspace lock poisoned")
+                .clone();
+            let revision = snapshot.scan_revision();
+            let (scanned, indexed) = tokio::task::spawn_blocking(move || {
+                let indexed = if scan_files {
+                    snapshot.scan()
+                } else {
+                    snapshot.rescan_manifests();
+                    0
+                };
+                (snapshot, indexed)
+            })
+            .await
+            .expect("workspace scan task panicked");
+            let documents = self.documents.read().expect("document lock poisoned");
+            let mut workspace = self.workspace.write().expect("workspace lock poisoned");
+            if !workspace.commit_scan(revision, scanned) {
+                continue;
+            }
+            for (uri, document) in documents.iter() {
+                workspace.insert_open_document(
+                    uri.clone(),
+                    IndexedFile::new(
+                        document.text.clone(),
+                        document.symbols.clone(),
+                        document.semantic.clone(),
+                        document.lint.clone(),
+                    ),
+                );
+            }
+            return indexed;
+        }
+    }
+
+    fn next_document_generation(&self, uri: &Uri, version: Option<i32>) -> u64 {
+        self.workspace_diagnostic_generation
+            .fetch_add(1, Ordering::AcqRel);
+        let mut generations = self
+            .document_generations
+            .lock()
+            .expect("document generation lock poisoned");
+        let generation = generations.entry(uri.clone()).or_default();
+        generation.serial += 1;
+        generation.pending = true;
+        if let Some(version) = version {
+            generation.version = version;
+        }
+        generation.serial
+    }
+
+    async fn wait_for_documents(&self) {
+        loop {
+            let notified = self.document_ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.pending_file_updates.load(Ordering::Acquire) == 0
+                && !self
+                    .document_generations
+                    .lock()
+                    .expect("document generation lock poisoned")
+                    .values()
+                    .any(|generation| generation.pending)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn document_generation(&self, uri: &Uri) -> Option<u64> {
+        self.document_generations
+            .lock()
+            .expect("document generation lock poisoned")
+            .get(uri)
+            .map(|generation| generation.serial)
+    }
+
+    async fn update_document(&self, uri: Uri, text: String, version: i32) {
+        let generation = self.next_document_generation(&uri, Some(version));
+        let analysis_uri = uri.clone();
+        let document = tokio::task::spawn_blocking(move || {
+            let analysis = analyze_document(&text);
+            let local_diagnostics = analysis.diagnostics(&analysis_uri, &text);
+            Arc::new(Document {
+                analysis_limited: analysis.analysis_limited,
+                text,
+                symbols: analysis.symbols,
+                semantic: analysis.semantic,
+                lint: analysis.lint,
+                lexical: analysis.lexical,
+                local_diagnostics,
+                version,
+            })
+        })
+        .await
+        .expect("document analysis task panicked");
+        {
+            let mut generations = self
+                .document_generations
+                .lock()
+                .expect("document generation lock poisoned");
+            let current = generations
+                .get_mut(&uri)
+                .expect("document generation exists");
+            if current.serial != generation {
+                return;
+            }
+            self.documents
+                .write()
+                .expect("document lock poisoned")
+                .insert(uri.clone(), Arc::clone(&document));
+            self.index_open_document(
+                uri,
+                &document.text,
+                document.symbols.clone(),
+                document.semantic.clone(),
+                document.lint.clone(),
+            );
+            current.pending = false;
+        }
+        self.document_ready.notify_waiters();
+        self.schedule_workspace_diagnostics();
+        self.publish_open_diagnostics().await;
+    }
+
+    async fn reload_disk_document(&self, uri: &Uri) {
+        let revision = self
+            .workspace
+            .write()
+            .expect("workspace lock poisoned")
+            .begin_file_change(uri);
+        let read_uri = uri.clone();
+        let indexed = tokio::task::spawn_blocking(move || IndexedFile::read(&read_uri))
+            .await
+            .expect("disk read task panicked");
+        let documents = self.documents.read().expect("document lock poisoned");
+        if !documents.contains_key(uri) {
+            self.workspace
+                .write()
+                .expect("workspace lock poisoned")
+                .apply_file_change(uri.clone(), revision, indexed.ok());
         }
     }
 }
@@ -440,34 +669,7 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        let indexed = self
-            .workspace
-            .write()
-            .expect("workspace lock poisoned")
-            .scan();
-        let open_documents = self
-            .documents
-            .read()
-            .expect("document lock poisoned")
-            .iter()
-            .map(|(uri, document)| {
-                (
-                    uri.clone(),
-                    IndexedFile::new(
-                        document.text.clone(),
-                        document.symbols.clone(),
-                        document.semantic.clone(),
-                        document.lint.clone(),
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        {
-            let mut workspace = self.workspace.write().expect("workspace lock poisoned");
-            for (uri, document) in open_documents {
-                workspace.insert(uri, document);
-            }
-        }
+        let indexed = self.rescan_workspace(|_| {}).await;
         if self.watch_files.load(Ordering::Relaxed) {
             let registration = Registration {
                 id: "sqformat-watch-squirrel-files".to_string(),
@@ -520,19 +722,39 @@ impl LanguageServer for Backend {
         &self,
         params: SemanticTokensParams,
     ) -> Result<Option<SemanticTokensResult>> {
+        self.wait_for_documents().await;
         let uri = params.text_document.uri;
-        let documents = self.documents.read().expect("document lock poisoned");
-        let Some(document) = documents.get(&uri) else {
+        let document = self
+            .documents
+            .read()
+            .expect("document lock poisoned")
+            .get(&uri)
+            .cloned();
+        let Some(document) = document else {
             return Ok(None);
         };
-        let workspace = self.workspace.read().expect("workspace lock poisoned");
-        let tokens = semantic_tokens(
-            &document.text,
-            &document.lexical,
-            &document.semantic,
-            workspace.file_targets(&uri),
-            &|name| workspace.global_declaration_kind(name),
-        );
+        let generation = self.document_generation(&uri);
+        let token_uri = uri.clone();
+        let workspace = self
+            .workspace
+            .read()
+            .expect("workspace lock poisoned")
+            .clone();
+        let tokens = tokio::task::spawn_blocking(move || {
+            let kinds = workspace.global_declaration_kinds();
+            semantic_tokens(
+                &document.text,
+                &document.lexical,
+                &document.semantic,
+                workspace.file_targets(&token_uri),
+                &|name| kinds.get(name).copied().flatten(),
+            )
+        })
+        .await
+        .expect("semantic token task panicked");
+        if self.document_generation(&uri) != generation {
+            return Err(tower_lsp_server::jsonrpc::Error::content_modified());
+        }
         Ok(Some(SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
             data: tokens,
@@ -545,101 +767,33 @@ impl LanguageServer for Backend {
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
         let document = params.text_document;
-        let analysis = analyze_document(&document.text);
-        let local_diagnostics = analysis.diagnostics(&document.uri, &document.text);
-        self.documents
-            .write()
-            .expect("document lock poisoned")
-            .insert(
-                document.uri.clone(),
-                Document {
-                    text: document.text.clone(),
-                    symbols: analysis.symbols.clone(),
-                    semantic: analysis.semantic.clone(),
-                    lint: analysis.lint.clone(),
-                    lexical: analysis.lexical,
-                    local_diagnostics,
-                    version: document.version,
-                },
-            );
-        self.index_open_document(
-            document.uri.clone(),
-            &document.text,
-            analysis.symbols,
-            analysis.semantic,
-            analysis.lint,
-        );
-        self.schedule_workspace_diagnostics();
-        self.publish_open_diagnostics().await;
+        self.update_document(document.uri, document.text, document.version)
+            .await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         let Some(change) = params.content_changes.into_iter().last() else {
             return;
         };
-        let uri = params.text_document.uri;
-        let version = params.text_document.version;
-        let analysis = analyze_document(&change.text);
-        let local_diagnostics = analysis.diagnostics(&uri, &change.text);
-        self.documents
-            .write()
-            .expect("document lock poisoned")
-            .insert(
-                uri.clone(),
-                Document {
-                    text: change.text.clone(),
-                    symbols: analysis.symbols.clone(),
-                    semantic: analysis.semantic.clone(),
-                    lint: analysis.lint.clone(),
-                    lexical: analysis.lexical,
-                    local_diagnostics,
-                    version,
-                },
-            );
-        self.index_open_document(
-            uri.clone(),
-            &change.text,
-            analysis.symbols,
-            analysis.semantic,
-            analysis.lint,
-        );
-        self.schedule_workspace_diagnostics();
-        self.publish_open_diagnostics().await;
+        self.update_document(
+            params.text_document.uri,
+            change.text,
+            params.text_document.version,
+        )
+        .await;
     }
 
     async fn did_save(&self, params: DidSaveTextDocumentParams) {
         if let Some(text) = params.text {
             let uri = params.text_document.uri;
             let version = self
-                .documents
-                .read()
-                .expect("document lock poisoned")
+                .document_generations
+                .lock()
+                .expect("document generation lock poisoned")
                 .get(&uri)
-                .map_or(0, |document| document.version);
-            let analysis = analyze_document(&text);
-            let local_diagnostics = analysis.diagnostics(&uri, &text);
-            self.documents
-                .write()
-                .expect("document lock poisoned")
-                .insert(
-                    uri.clone(),
-                    Document {
-                        text: text.clone(),
-                        symbols: analysis.symbols.clone(),
-                        semantic: analysis.semantic.clone(),
-                        lint: analysis.lint.clone(),
-                        lexical: analysis.lexical,
-                        local_diagnostics,
-                        version,
-                    },
-                );
-            self.index_open_document(
-                uri,
-                &text,
-                analysis.symbols,
-                analysis.semantic,
-                analysis.lint,
-            );
+                .map_or(0, |generation| generation.version);
+            self.update_document(uri, text, version).await;
+            return;
         }
         self.schedule_workspace_diagnostics();
         self.publish_open_diagnostics().await;
@@ -647,11 +801,26 @@ impl LanguageServer for Backend {
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
+        let generation = self.next_document_generation(&uri, None);
         self.documents
             .write()
             .expect("document lock poisoned")
             .remove(&uri);
-        self.reload_disk_document(&uri);
+        self.reload_disk_document(&uri).await;
+        {
+            let mut generations = self
+                .document_generations
+                .lock()
+                .expect("document generation lock poisoned");
+            let current = generations
+                .get_mut(&uri)
+                .expect("document generation exists");
+            if current.serial != generation {
+                return;
+            }
+            current.pending = false;
+        }
+        self.document_ready.notify_waiters();
         self.schedule_workspace_diagnostics();
         let _publication = self.diagnostic_publication.lock().await;
         self.client.publish_diagnostics(uri, Vec::new(), None).await;
@@ -660,6 +829,7 @@ impl LanguageServer for Backend {
     }
 
     async fn formatting(&self, params: DocumentFormattingParams) -> Result<Option<Vec<TextEdit>>> {
+        self.wait_for_documents().await;
         if !self.provide_formatting.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -670,13 +840,23 @@ impl LanguageServer for Backend {
             .read()
             .expect("document lock poisoned")
             .get(&uri)
+            .filter(|document| !document.analysis_limited)
             .map(|document| document.text.clone());
         let Some(source) = source else {
             return Ok(None);
         };
 
+        let generation = self.document_generation(&uri);
         let format = self.discovered_format(&uri).await;
-        match sqfmt_lib::format_source(&source, format) {
+        let format_source = source.clone();
+        let formatted =
+            tokio::task::spawn_blocking(move || sqfmt_lib::format_source(&format_source, format))
+                .await
+                .expect("formatting task panicked");
+        if self.document_generation(&uri) != generation {
+            return Err(tower_lsp_server::jsonrpc::Error::content_modified());
+        }
+        match formatted {
             Ok(formatted) if formatted != source => Ok(Some(vec![TextEdit::new(
                 full_document_range(&source),
                 formatted,
@@ -693,6 +873,7 @@ impl LanguageServer for Backend {
         &self,
         params: DocumentSymbolParams,
     ) -> Result<Option<DocumentSymbolResponse>> {
+        self.wait_for_documents().await;
         let document = self
             .documents
             .read()
@@ -713,6 +894,7 @@ impl LanguageServer for Backend {
         &self,
         params: WorkspaceSymbolParams,
     ) -> Result<Option<WorkspaceSymbolResponse>> {
+        self.wait_for_documents().await;
         let symbols = self
             .workspace
             .read()
@@ -722,6 +904,7 @@ impl LanguageServer for Backend {
     }
 
     async fn completion(&self, params: CompletionParams) -> Result<Option<CompletionResponse>> {
+        self.wait_for_documents().await;
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
         let source = self
@@ -850,6 +1033,7 @@ impl LanguageServer for Backend {
     }
 
     async fn signature_help(&self, params: SignatureHelpParams) -> Result<Option<SignatureHelp>> {
+        self.wait_for_documents().await;
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let (source, cached_semantic) = {
@@ -914,6 +1098,7 @@ impl LanguageServer for Backend {
         &self,
         params: GotoDefinitionParams,
     ) -> Result<Option<GotoDefinitionResponse>> {
+        self.wait_for_documents().await;
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let file_targets = self
@@ -994,6 +1179,7 @@ impl LanguageServer for Backend {
     }
 
     async fn hover(&self, params: HoverParams) -> Result<Option<Hover>> {
+        self.wait_for_documents().await;
         let uri = params.text_document_position_params.text_document.uri;
         let position = params.text_document_position_params.position;
         let member = {
@@ -1079,6 +1265,7 @@ impl LanguageServer for Backend {
     }
 
     async fn references(&self, params: ReferenceParams) -> Result<Option<Vec<Location>>> {
+        self.wait_for_documents().await;
         let uri = params.text_document_position.text_document.uri;
         let position = params.text_document_position.position;
         let member = {
@@ -1147,6 +1334,7 @@ impl LanguageServer for Backend {
         &self,
         params: TextDocumentPositionParams,
     ) -> Result<Option<PrepareRenameResponse>> {
+        self.wait_for_documents().await;
         if self
             .workspace
             .read()
@@ -1224,6 +1412,7 @@ impl LanguageServer for Backend {
     }
 
     async fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>> {
+        self.wait_for_documents().await;
         if !is_valid_identifier(&params.new_name) {
             return Err(tower_lsp_server::jsonrpc::Error::invalid_params(
                 "new name must be a valid non-keyword Squirrel identifier",
@@ -1394,6 +1583,9 @@ impl LanguageServer for Backend {
     }
 
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
+        self.workspace_diagnostic_generation
+            .fetch_add(1, Ordering::AcqRel);
+        self.pending_file_updates.fetch_add(1, Ordering::AcqRel);
         let open_documents: Vec<_> = self
             .documents
             .read()
@@ -1401,9 +1593,10 @@ impl LanguageServer for Backend {
             .keys()
             .cloned()
             .collect();
-        {
+        let mut manifests_changed = false;
+        let changes = {
             let mut workspace = self.workspace.write().expect("workspace lock poisoned");
-            let mut manifests_changed = false;
+            let mut changes = Vec::new();
             for change in params.changes {
                 if change.uri.path().as_str().ends_with("mod.json") {
                     manifests_changed = true;
@@ -1415,53 +1608,80 @@ impl LanguageServer for Backend {
                     .as_str()
                     .ends_with(sqfmt_lib::config::CONFIG_FILE_NAME)
                 {
+                    // Settings are reread on every pass; forget what was logged so a config
+                    // that is still broken after the edit is reported again.
+                    self.logged_config_messages
+                        .lock()
+                        .expect("config message lock poisoned")
+                        .clear();
                     continue;
                 }
                 if open_documents.contains(&change.uri) {
                     continue;
                 }
-                if change.typ == FileChangeType::DELETED {
-                    workspace.remove(&change.uri);
-                } else if let Some(indexed) = IndexedFile::read(&change.uri) {
-                    workspace.insert(change.uri, indexed);
+                let revision = workspace.begin_file_change(&change.uri);
+                changes.push((change, revision));
+            }
+            changes
+        };
+        let changes = tokio::task::spawn_blocking(move || {
+            changes
+                .into_iter()
+                .map(|(change, revision)| {
+                    let result = if change.typ == FileChangeType::DELETED {
+                        Ok(None)
+                    } else {
+                        IndexedFile::read(&change.uri).map(Some)
+                    };
+                    (change.uri, revision, result)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .expect("watched file task panicked");
+        let mut errors = Vec::new();
+        {
+            let documents = self.documents.read().expect("document lock poisoned");
+            let mut workspace = self.workspace.write().expect("workspace lock poisoned");
+            for (uri, revision, result) in changes {
+                if documents.contains_key(&uri) {
+                    continue;
+                }
+                let (file, error) = match result {
+                    Ok(file) => (file, None),
+                    Err(error) => (
+                        None,
+                        Some(format!(
+                            "failed to index {}: {error}; removed stale index entry",
+                            uri.as_str()
+                        )),
+                    ),
+                };
+                if workspace.apply_file_change(uri, revision, file)
+                    && let Some(error) = error
+                {
+                    errors.push(error);
                 }
             }
-            // A manifest change moves scripts between VMs, so the mapping is rebuilt wholesale.
-            if manifests_changed {
-                workspace.rescan_manifests();
-            }
         }
+        for error in errors {
+            self.client.log_message(MessageType::WARNING, error).await;
+        }
+        if manifests_changed {
+            self.refresh_workspace(false).await;
+        }
+        self.pending_file_updates.fetch_sub(1, Ordering::AcqRel);
+        self.document_ready.notify_waiters();
         self.schedule_workspace_diagnostics();
         self.publish_open_diagnostics().await;
     }
 
     async fn did_change_workspace_folders(&self, params: DidChangeWorkspaceFoldersParams) {
-        let open_documents: Vec<_> = self
-            .documents
-            .read()
-            .expect("document lock poisoned")
-            .iter()
-            .map(|(uri, document)| {
-                (
-                    uri.clone(),
-                    IndexedFile::new(
-                        document.text.clone(),
-                        document.symbols.clone(),
-                        document.semantic.clone(),
-                        document.lint.clone(),
-                    ),
-                )
-            })
-            .collect();
-        {
-            let mut workspace = self.workspace.write().expect("workspace lock poisoned");
+        self.rescan_workspace(move |workspace| {
             workspace.remove_folders(&params.event.removed);
             workspace.add_folders(params.event.added);
-            workspace.scan();
-            for (uri, document) in open_documents {
-                workspace.insert(uri, document);
-            }
-        }
+        })
+        .await;
         self.schedule_workspace_diagnostics();
         self.publish_open_diagnostics().await;
     }
@@ -1813,8 +2033,24 @@ fn member_owner(
     workspace.member_owner_for_type(&receiver, name)
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Both async workers and spawn_blocking workers need room for the parser's recursive AST
+    // traversals. The token-level depth limit bounds hostile inputs before those traversals.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .thread_stack_size(64 * 1024 * 1024)
+        .max_blocking_threads(16)
+        .build()
+        .expect("failed to build language server runtime");
+    runtime.block_on(async {
+        tokio::spawn(run_server())
+            .await
+            .expect("language server task panicked");
+    });
+}
+
+async fn run_server() {
     let stdin = tokio::io::stdin();
     let stdout = tokio::io::stdout();
     let (service, socket) = LspService::new(Backend::new);

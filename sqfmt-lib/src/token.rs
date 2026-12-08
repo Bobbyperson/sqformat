@@ -1,11 +1,33 @@
 use crate::combinators::{
-    alt, cond_or, empty_line, iter, new_line, pair, single_line, space, tuple,
+    alt, cond_or, empty_line, indented, iter, new_line, pair, single_line, space, tuple,
 };
 use crate::comment::{comment, comment_no_wrap};
 use crate::writer::Writer;
 use sqparse::token::{
     Comment, LiteralBase, LiteralToken, StringToken, TerminalToken, Token, TokenLine, TokenType,
 };
+
+/// Empty delimiters still own comments. Emit those at body depth, never glued to the opener.
+pub fn empty_delimited<'s>(
+    open: &'s Token<'s>,
+    close: &'s Token<'s>,
+    compact: bool,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+    move |i| {
+        if compact
+            && let Some(written) =
+                single_line(pair(token(open), token_ignoring_blank_lines(close)))(i.clone())
+        {
+            return Some(written);
+        }
+        tuple((
+            token(open),
+            indented(token_before_lines_only(close)),
+            empty_line,
+            token_without_before_lines(close),
+        ))(i)
+    }
+}
 
 pub fn token<'s>(token: &'s Token<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
@@ -189,10 +211,14 @@ pub fn discard_token<'s>(token: &'s Token<'s>) -> impl FnOnce(Writer) -> Option<
     move |mut i| {
         // Only reject in single_line mode if there are comments to emit on the new_line.
         // An empty new_line (just a line break, no comments) doesn't need to be emitted.
-        if token
-            .new_line
-            .as_ref()
-            .is_some_and(|line| !line.comments.is_empty())
+        if (token
+            .before_lines
+            .iter()
+            .any(|line| !line.comments.is_empty())
+            || token
+                .new_line
+                .as_ref()
+                .is_some_and(|line| !line.comments.is_empty()))
             && i.is_single_line()
         {
             return None;
@@ -252,7 +278,11 @@ fn token_before_lines<'s>(
             if was_last_empty {
                 i = new_line(i)?;
             } else {
-                i = pair(inline_comment_list(&before_line.comments), empty_line)(i)?;
+                i = tuple((
+                    empty_line,
+                    inline_comment_list(&before_line.comments),
+                    empty_line,
+                ))(i)?;
             }
         }
 
@@ -269,7 +299,11 @@ fn single_line_comment_list<'s>(
 fn multi_line_comment_list<'s>(
     comments: &'s [Comment<'s>],
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
-    iter(comments.iter().map(|c| tuple((comment(c), empty_line))))
+    iter(
+        comments
+            .iter()
+            .map(|c| tuple((empty_line, comment(c), empty_line))),
+    )
 }
 
 fn inline_comment_list<'s>(

@@ -1,8 +1,11 @@
 use clap::Parser;
 use rayon::prelude::*;
 use similar::{ChangeTag, TextDiff};
-use std::io::{self, Read};
-use std::path::Path;
+use std::collections::HashSet;
+use std::io::{self, IsTerminal, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqfmt_lib::config::{self, FileConfig, Format};
 
@@ -101,30 +104,18 @@ fn is_squirrel_file(path: &Path) -> bool {
         .is_some_and(|ext| SQUIRREL_EXTENSIONS.contains(&ext))
 }
 
-fn collect_squirrel_files(dir: &Path, out: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("{}: {}", dir.display(), e);
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_squirrel_files(&path, out);
-        } else if is_squirrel_file(&path) {
-            out.push(path.to_string_lossy().into_owned());
-        }
-    }
-}
-
+/// Symlinks are followed, but each real directory is walked once, so a link cycle or two links to
+/// the same folder cannot repeat files.
 fn collect_lint_files(
     dir: &Path,
+    visited: &mut HashSet<PathBuf>,
     squirrel: &mut Vec<String>,
     manifests: &mut Vec<String>,
     errors: &mut Vec<(String, String)>,
 ) {
+    if !visited.insert(canonical_path(dir)) {
+        return;
+    }
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) => {
@@ -141,14 +132,34 @@ fn collect_lint_files(
             }
         };
         let path = entry.path();
-        if path.is_dir() {
-            collect_lint_files(&path, squirrel, manifests, errors);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push((path.to_string_lossy().into_owned(), error.to_string()));
+                continue;
+            }
+        };
+        if metadata.is_dir() {
+            collect_lint_files(&path, visited, squirrel, manifests, errors);
         } else if is_squirrel_file(&path) {
             squirrel.push(path.to_string_lossy().into_owned());
         } else if path.file_name().is_some_and(|name| name == "mod.json") {
             manifests.push(path.to_string_lossy().into_owned());
         }
     }
+}
+
+/// The path with links and `.` components resolved, or as given when it cannot be resolved.
+fn canonical_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Sorted paths, keeping only the first spelling of each file so `. ./a.nut` lints it once.
+fn unique_paths(mut paths: Vec<String>) -> Vec<String> {
+    paths.sort();
+    let mut seen = HashSet::new();
+    paths.retain(|path| seen.insert(canonical_path(Path::new(path))));
+    paths
 }
 
 /// The format to use: the discovered or named `.sqformat.toml`, with command-line flags on top.
@@ -208,10 +219,8 @@ fn exit_on_error<T>(result: Result<T, config::ConfigError>) -> T {
 }
 
 fn print_diff(filename: &str, original: &str, formatted: &str) {
-    use std::io::IsTerminal;
-
     let diff = TextDiff::from_lines(original, formatted);
-    let color = std::io::stdout().is_terminal();
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
     print!("--- a/{filename}\n+++ b/{filename}\n");
     for hunk in diff.unified_diff().iter_hunks() {
@@ -259,7 +268,6 @@ fn summary_line(reformatted: usize, unchanged: usize, check_mode: bool) {
 
 enum FileOutcome {
     Processed { original: String, formatted: String },
-    Skipped,
     IoError(String),
     FormatError(String),
 }
@@ -267,7 +275,6 @@ enum FileOutcome {
 fn process_file(file: &str, format: &Format) -> FileOutcome {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => return FileOutcome::Skipped,
         Err(e) => return FileOutcome::IoError(e.to_string()),
     };
     match sqfmt_lib::format_source(&source, format.clone()) {
@@ -277,6 +284,89 @@ fn process_file(file: &str, format: &Format) -> FileOutcome {
         },
         Err(e) => FileOutcome::FormatError(e),
     }
+}
+
+/// A panic in one source file must be reported like any other per-file failure.
+fn catch_file<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        format!("processing failed: {message}")
+    })?
+}
+
+fn diagnostic_text(error: &str, github_actions: bool) -> String {
+    if !github_actions
+        && io::stderr().is_terminal()
+        && io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none()
+    {
+        return error.to_string();
+    }
+    let mut plain = String::new();
+    let mut chars = error.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else {
+            plain.push(character);
+        }
+    }
+    plain
+}
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Resolve symlinks first so replacing their target leaves the link itself intact.
+fn atomic_write(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let target = std::fs::canonicalize(path)?;
+    let permissions = std::fs::metadata(&target)?.permissions();
+    if permissions.readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("file has no parent directory"))?;
+    let (temporary, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".sqformat-{}-{id}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(file) => break (TemporaryFile(path), file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    file.set_permissions(permissions)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&temporary.0, &target)
 }
 
 fn line_column(source: &str, offset: usize) -> (usize, usize) {
@@ -353,10 +443,11 @@ fn print_lint_diagnostic(
 }
 
 fn print_lint_error(github_actions: bool, file: &str, error: &str) {
+    let error = diagnostic_text(error, github_actions);
     if github_actions {
         println!(
             "{}",
-            github_annotation("error", file, None, "sqformat", error)
+            github_annotation("error", file, None, "sqformat", &error)
         );
     } else {
         eprintln!("{}: {}", file, error);
@@ -368,6 +459,7 @@ fn run_lint(args: &Args) -> bool {
     let mut files = Vec::new();
     let mut manifests = Vec::new();
     let mut discovery_errors = Vec::new();
+    let mut visited = HashSet::new();
     let paths: Vec<&str> = if args.files.is_empty() {
         vec!["."]
     } else {
@@ -378,6 +470,7 @@ fn run_lint(args: &Args) -> bool {
         if Path::new(path).is_dir() {
             collect_lint_files(
                 Path::new(path),
+                &mut visited,
                 &mut files,
                 &mut manifests,
                 &mut discovery_errors,
@@ -391,27 +484,27 @@ fn run_lint(args: &Args) -> bool {
             files.push(path.to_string());
         }
     }
-    files.sort();
-    files.dedup();
-    manifests.sort();
-    manifests.dedup();
+    let files = unique_paths(files);
+    let manifests = unique_paths(manifests);
     let script_targets = manifests
         .iter()
         .flat_map(|manifest| sqfmt_lint::read_manifest(Path::new(manifest)))
-        .map(|(path, entry)| (path, entry.targets))
+        .map(|(path, entry)| (canonical_path(&path), entry.targets))
         .collect::<std::collections::HashMap<_, _>>();
 
     let results: Vec<_> = files
         .par_iter()
         .map(|file| {
-            let analysis = std::fs::read_to_string(file)
-                .map_err(|error| error.to_string())
-                .and_then(|source| {
-                    sqfmt_lint::analyze(&source).map(|analysis| {
-                        let semantic = sqfmt_lint::semantic::analyze(&source);
-                        (source, analysis, semantic)
+            let analysis = catch_file(|| {
+                std::fs::read_to_string(file)
+                    .map_err(|error| error.to_string())
+                    .and_then(|source| {
+                        sqfmt_lint::analyze(&source).map(|analysis| {
+                            let semantic = sqfmt_lint::semantic::analyze(&source);
+                            (source, analysis, semantic)
+                        })
                     })
-                });
+            });
             (file.clone(), analysis)
         })
         .collect();
@@ -448,7 +541,7 @@ fn run_lint(args: &Args) -> bool {
                 id: file.clone(),
                 document: semantic,
                 targets: script_targets
-                    .get(Path::new(file))
+                    .get(&canonical_path(Path::new(file)))
                     .copied()
                     .unwrap_or(sqfmt_lint::VmTargets::ALL),
             }),
@@ -458,16 +551,32 @@ fn run_lint(args: &Args) -> bool {
         select: config.lint.select.map(|rules| rules.into_iter().collect()),
         extend_select: config.lint.extend_select.into_iter().collect(),
         extend_ignore: config.lint.extend_ignore.into_iter().collect(),
+        known_signals: config.lint.known_signals.into_iter().collect(),
     };
+    for selector in lint_options.unknown_selectors() {
+        eprintln!("warning: unknown lint rule `{selector}` in config");
+    }
     let mut finding_count = 0;
     for ((file, source), analysis) in successful_files.iter().zip(&analyses) {
-        let mut diagnostics = workspace.diagnostics_with_options(analysis, lint_options.clone());
-        diagnostics.extend(
-            semantic_workspace
-                .diagnostics(file)
-                .into_iter()
-                .filter(|diagnostic| lint_options.enables(diagnostic.rule)),
-        );
+        let diagnostics = catch_file(|| {
+            let mut diagnostics =
+                workspace.diagnostics_with_options(analysis, lint_options.clone());
+            diagnostics.extend(
+                semantic_workspace
+                    .diagnostics(file)
+                    .into_iter()
+                    .filter(|diagnostic| lint_options.enables(diagnostic.rule)),
+            );
+            Ok(diagnostics)
+        });
+        let mut diagnostics = match diagnostics {
+            Ok(diagnostics) => diagnostics,
+            Err(error) => {
+                print_lint_error(args.github_actions, file, &error);
+                had_error = true;
+                continue;
+            }
+        };
         analysis.retain_unsuppressed(&mut diagnostics);
         diagnostics.sort_by(|left, right| {
             left.range
@@ -524,6 +633,29 @@ fn run_lint(args: &Args) -> bool {
 fn main() {
     let args = Args::parse();
 
+    // Both parser/AST destruction and semantic checks can recurse thousands of levels.
+    // Run the coordinator here too, not just the parallel file analysis workers.
+    // Bound default stack reservations on high-core hosts; an explicit Rayon setting wins.
+    let workers = if std::env::var_os("RAYON_NUM_THREADS").is_some() {
+        0
+    } else {
+        std::thread::available_parallelism().map_or(1, |count| count.get().min(8))
+    };
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads(workers)
+        .stack_size(64 * 1024 * 1024)
+        .build()
+    {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("error: could not start worker threads: {error}");
+            std::process::exit(1);
+        }
+    };
+    pool.install(|| run(args));
+}
+
+fn run(args: Args) {
     if args.lint {
         if run_lint(&args) {
             std::process::exit(1);
@@ -536,11 +668,12 @@ fn main() {
     if args.files.is_empty() {
         let display_name = args.stdin_filename.as_deref().unwrap_or("<stdin>");
         let mut source = String::new();
-        io::stdin()
-            .read_to_string(&mut source)
-            .expect("Failed to read stdin");
+        if let Err(error) = io::stdin().read_to_string(&mut source) {
+            eprintln!("{display_name}: {error}");
+            std::process::exit(1);
+        }
 
-        match sqfmt_lib::format_source(&source, format) {
+        match catch_file(|| sqfmt_lib::format_source(&source, format)) {
             Ok(formatted) => {
                 if args.diff {
                     if formatted != source {
@@ -557,13 +690,15 @@ fn main() {
                 }
             }
             Err(e) => {
-                eprintln!("{}: {}", display_name, e);
+                eprintln!("{}: {}", display_name, diagnostic_text(&e, false));
                 std::process::exit(1);
             }
         }
     } else {
         let mut had_error = false;
         let mut files: Vec<String> = Vec::new();
+        let mut visited = HashSet::new();
+        let mut discovery_errors = Vec::new();
 
         for path in &args.files {
             if Path::new(path).is_dir() {
@@ -572,11 +707,23 @@ fn main() {
                     had_error = true;
                     continue;
                 }
-                collect_squirrel_files(Path::new(path), &mut files);
+                collect_lint_files(
+                    Path::new(path),
+                    &mut visited,
+                    &mut files,
+                    &mut Vec::new(),
+                    &mut discovery_errors,
+                );
             } else {
                 files.push(path.clone());
             }
         }
+
+        for (path, error) in discovery_errors {
+            eprintln!("{path}: {error}");
+            had_error = true;
+        }
+        let files = unique_paths(files);
 
         let total = files.len();
         let tracking = args.inplace || args.check || args.diff;
@@ -586,7 +733,11 @@ fn main() {
 
         let outcomes: Vec<(String, FileOutcome)> = files
             .par_iter()
-            .map(|file| (file.clone(), process_file(file, &format)))
+            .map(|file| {
+                let outcome = catch_file(|| Ok(process_file(file, &format)))
+                    .unwrap_or_else(FileOutcome::FormatError);
+                (file.clone(), outcome)
+            })
             .collect();
 
         for (i, (file, outcome)) in outcomes.into_iter().enumerate() {
@@ -594,15 +745,12 @@ fn main() {
                 eprintln!("[{}/{}] {}", i + 1, total, file);
             }
             match outcome {
-                FileOutcome::Skipped => {
-                    eprintln!("{}: skipping (not valid UTF-8)", file);
-                }
                 FileOutcome::IoError(e) => {
-                    eprintln!("{}: {}", file, e);
+                    eprintln!("{}: {}", file, diagnostic_text(&e, false));
                     had_error = true;
                 }
                 FileOutcome::FormatError(e) => {
-                    eprintln!("{}: {}", file, e);
+                    eprintln!("{}: {}", file, diagnostic_text(&e, false));
                     had_error = true;
                 }
                 FileOutcome::Processed {
@@ -622,7 +770,7 @@ fn main() {
                         }
                     } else if args.inplace {
                         if changed {
-                            if let Err(e) = std::fs::write(&file, &formatted) {
+                            if let Err(e) = atomic_write(Path::new(&file), formatted.as_bytes()) {
                                 eprintln!("{}: {}", file, e);
                                 had_error = true;
                                 continue;
@@ -661,7 +809,20 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::github_annotation;
+    use super::{catch_file, github_annotation};
+
+    #[test]
+    fn a_per_file_panic_does_not_stop_other_files() {
+        let outcomes = [0, 1, 2].map(|file| {
+            catch_file(|| {
+                assert_ne!(file, 1, "bad file");
+                Ok(file)
+            })
+        });
+        assert_eq!(outcomes[0], Ok(0));
+        assert!(outcomes[1].as_ref().unwrap_err().contains("bad file"));
+        assert_eq!(outcomes[2], Ok(2));
+    }
 
     #[test]
     fn github_annotations_escape_untrusted_command_data_and_titles() {

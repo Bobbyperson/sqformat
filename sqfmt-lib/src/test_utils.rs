@@ -1299,8 +1299,41 @@ mod integration_tests {
                 "{\n",
                 "    // fmt: off\n",
                 "  DoThing(  1,2 );\n",
+                "}", // The unmatched region preserves the original missing final newline.
+            )
+        );
+    }
+
+    #[test]
+    fn fmt_markers_inside_block_comments_are_ignored() {
+        let input = indoc! {"
+            /*
+            // fmt: off
+            */
+            void function Example(){DoThing(1)}
+        "};
+        assert_eq!(
+            format_test(input),
+            concat!(
+                "/*\n",
+                "// fmt: off\n",
+                "*/\n",
+                "void function Example()\n",
+                "{\n",
+                "    DoThing( 1 )\n",
                 "}\n",
             )
         );
+    }
+
+    #[test]
+    fn fmt_markers_inside_strings_are_ignored() {
+        let input = concat!(
+            "string text = @\"\n",
+            "// fmt: off\n",
+            "\"\n",
+            "void function Example(){DoThing(1)}\n",
+        );
+        assert!(format_test(input).contains("    DoThing( 1 )\n"));
     }
 }

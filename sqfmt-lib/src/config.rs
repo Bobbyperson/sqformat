@@ -46,9 +46,12 @@ impl Format {
 
     /// Sets the indent from a style name and a width, the two settings that describe it together.
     pub fn set_indent(&mut self, style: &str, width: usize) -> Result<(), ConfigError> {
+        if !(1..=16).contains(&width) {
+            return Err(ConfigError::IndentWidth(width));
+        }
         self.indent = match style {
             "tab" => "\t".to_string(),
-            style if style.starts_with("space") => " ".repeat(width),
+            "space" => " ".repeat(width),
             other => return Err(ConfigError::IndentStyle(other.to_string())),
         };
         self.indent_columns = width;
@@ -64,6 +67,9 @@ pub struct LintConfig {
     pub extend_select: Vec<String>,
     #[serde(default)]
     pub extend_ignore: Vec<String>,
+    /// Signals registered outside the linted files, which `unregistered-signal` accepts.
+    #[serde(default)]
+    pub known_signals: Vec<String>,
 }
 
 /// A `.sqformat.toml` file. Every setting is optional, so an absent one keeps its default.
@@ -148,6 +154,7 @@ pub enum ConfigError {
     Read(PathBuf, String),
     Parse(PathBuf, String),
     IndentStyle(String),
+    IndentWidth(usize),
 }
 
 impl fmt::Display for ConfigError {
@@ -161,6 +168,9 @@ impl fmt::Display for ConfigError {
                 formatter,
                 "unknown indent_style {style:?} (expected \"tab\" or \"space\")"
             ),
+            ConfigError::IndentWidth(width) => {
+                write!(formatter, "invalid indent_width {width} (expected 1..=16)")
+            }
         }
     }
 }

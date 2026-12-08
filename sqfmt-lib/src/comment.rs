@@ -10,6 +10,10 @@ const SINGLE_MULTI_END: &str = " */";
 pub fn comment<'s>(comment: &'s Comment<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| match comment {
         Comment::MultiLine(val) => multi_line_comment(val)(i),
+        Comment::SingleLine(val) if matches!(val.trim(), "fmt: off" | "fmt: on") => pair(
+            empty_line,
+            single_line_comment_no_wrap(SINGLE_LINE_START, val),
+        )(i),
         Comment::SingleLine(val) => single_line_comment(SINGLE_LINE_START, val)(i),
         Comment::ScriptStyle(val) => preprocessor_comment(val)(i),
     }
@@ -98,7 +102,7 @@ fn preprocessor_comment<'s>(val: &'s str) -> impl FnOnce(Writer) -> Option<Write
         let i = if is_else || is_close {
             i.adjust_preproc_depth(-1).empty_line()?
         } else {
-            i
+            i.empty_line()?
         };
         let i = i.write(PREPROCESSOR_START)?.write(val)?.write_new_line()?;
         let i = if is_open || is_else {

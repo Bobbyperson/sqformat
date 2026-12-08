@@ -257,13 +257,17 @@ def check_duplicate_declarations(server):
     client.shutdown()
     shutil.rmtree(root)
     reported = [
-        (item["range"]["start"]["line"], item["severity"], item["message"]) for item in published
+        (item["range"]["start"]["line"], item["severity"], item["message"])
+        for item in published
+        if item.get("code") == "duplicate-declaration"
     ]
     assert reported == [
         (3, 2, "`value` is already declared in this scope"),
         (4, 2, "`player` shadows the parameter of the same name"),
     ], reported
-    related = published[0]["relatedInformation"][0]
+    related = next(
+        item for item in published if item.get("code") == "duplicate-declaration"
+    )["relatedInformation"][0]
     assert related["location"]["range"]["start"]["line"] == 2, related
 
 
@@ -424,7 +428,9 @@ def check_type_mismatch(server):
     client.shutdown()
     shutil.rmtree(root)
     reported = [
-        (item["range"]["start"]["line"], item["severity"], item["message"]) for item in published
+        (item["range"]["start"]["line"], item["severity"], item["message"])
+        for item in published
+        if item.get("code") == "initializer-type"
     ]
     assert reported == [(3, 2, "`Pilot` is not a `Loadout`")], reported
 

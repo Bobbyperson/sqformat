@@ -1,6 +1,6 @@
 use sqparse::ast::{
-    ClassDefinition, Expression, FunctionDefinition, GlobalDefinition, IfStatementType, Slot,
-    Statement, StatementType, TableSlotType, VarDefinitionStatement,
+    ClassDefinition, ConstDefinitionStatement, Expression, FunctionDefinition, GlobalDefinition,
+    IfStatementType, Slot, Statement, StatementType, TableSlotType, VarDefinitionStatement,
 };
 use sqparse::token::{Comment, LiteralToken, Token};
 use std::collections::HashSet;
@@ -11,6 +11,9 @@ mod manifest;
 mod rules;
 pub mod semantic;
 mod semantic_rules;
+mod vanilla_signals;
+
+pub use sqfmt_lib::MAX_ANALYSIS_DEPTH;
 
 pub use conditional::{
     ConditionalSpan, VmTargets, condition_targets, conditional_spans, targets_at,
@@ -47,6 +50,37 @@ pub const UNREACHABLE_CODE_RULE: &str = "unreachable-code";
 pub const DUPLICATE_SWITCH_CASE_RULE: &str = "duplicate-switch-case";
 pub const NO_EFFECT_EXPRESSION_RULE: &str = "no-effect-expression";
 
+/// Every rule ID, for checking the names a config selects or ignores.
+pub const RULES: &[&str] = &[
+    THREADED_LOOP_RULE,
+    INVALID_ENTITY_RULE,
+    WAIT_ZERO_RULE,
+    UNREGISTERED_SIGNAL_RULE,
+    UNCHECKED_ENCODED_EHANDLE_RULE,
+    ENTITY_USE_AFTER_YIELD_RULE,
+    UNSAFE_ARRAY_INDEX_RULE,
+    UNRESOLVED_MANIFEST_CALLBACK_RULE,
+    REMOTE_FUNCTION_CONTRACT_RULE,
+    THREAD_IN_POLLING_LOOP_RULE,
+    FIND_USED_AS_BOOLEAN_RULE,
+    INVALID_REMOTE_ARGUMENT_TYPE_RULE,
+    INVALID_HTTP_REQUEST_OPTIONS_RULE,
+    UNSAFE_FILE_SIZE_QUERY_RULE,
+    EMPTY_ELSE_RULE,
+    UNREACHABLE_CODE_RULE,
+    DUPLICATE_SWITCH_CASE_RULE,
+    NO_EFFECT_EXPRESSION_RULE,
+    DUPLICATE_DECLARATION_RULE,
+    INVALID_MEMBER_RULE,
+    CALL_ARITY_RULE,
+    ARGUMENT_TYPE_RULE,
+    INITIALIZER_TYPE_RULE,
+    RETURN_TYPE_RULE,
+    REMOTE_FUNCTION_NOT_GLOBAL_RULE,
+    CALLBACK_SIGNATURE_MISMATCH_RULE,
+    UNUSED_VARIABLE_RULE,
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
     threaded_functions: HashSet<String>,
@@ -58,6 +92,15 @@ pub struct Analysis {
     registered_remote_functions: HashSet<String>,
     remote_calls: Vec<RemoteCall>,
     suppressions: Vec<Suppression>,
+    /// `RegisterSignal( NAME )` calls whose argument is an identifier, resolved through
+    /// `const string` declarations once the workspace is known.
+    registered_signal_constants: HashSet<String>,
+    /// File-level `const string NAME = "value"` declarations, visible only in this file.
+    string_constants: Vec<(String, String)>,
+    /// `global const string NAME = "value"` declarations, visible in every file.
+    global_string_constants: Vec<(String, String)>,
+    /// For each named function, whether calling it always suspends the thread.
+    wait_summaries: Vec<(String, WaitSummary)>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +113,16 @@ struct Suppression {
 struct Candidate {
     function: String,
     range: Range<usize>,
+    /// Functions the loop body calls; a loop calling one that always waits does suspend.
+    callees: Vec<String>,
+}
+
+/// Whether a function body always suspends before it can return. `callees` are the functions it
+/// calls unconditionally before any branch; the body also waits if any of them always waits.
+#[derive(Clone, Debug, Default)]
+struct WaitSummary {
+    waits: bool,
+    callees: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +171,9 @@ pub struct LintOptions {
     pub select: Option<HashSet<String>>,
     pub extend_select: HashSet<String>,
     pub extend_ignore: HashSet<String>,
+    /// Signals registered outside the linted files, such as by scripts that were not selected.
+    /// Signals that vanilla Titanfall 2 scripts register are always known.
+    pub known_signals: HashSet<String>,
 }
 
 impl LintOptions {
@@ -133,6 +189,23 @@ impl LintOptions {
                     selector_matches(rules, rule)
                 })
             || self.advisory && is_advisory_rule(rule)
+    }
+
+    /// Selected or ignored names that are neither a rule ID nor `ALL`, sorted, so a typo in a
+    /// config can be reported instead of silently matching nothing.
+    pub fn unknown_selectors(&self) -> Vec<&str> {
+        let mut unknown = self
+            .select
+            .iter()
+            .flatten()
+            .chain(&self.extend_select)
+            .chain(&self.extend_ignore)
+            .map(String::as_str)
+            .filter(|selector| *selector != "ALL" && !RULES.contains(selector))
+            .collect::<Vec<_>>();
+        unknown.sort_unstable();
+        unknown.dedup();
+        unknown
     }
 }
 
@@ -154,11 +227,23 @@ pub struct Workspace {
     consumed_signals: HashSet<String>,
     registered_remote_functions: HashSet<String>,
     function_signatures: Vec<FunctionSignature>,
+    /// Functions every definition of which suspends the calling thread.
+    always_waiting_functions: HashSet<String>,
 }
 
 impl Workspace {
     pub fn new<'a>(analyses: impl IntoIterator<Item = &'a Analysis>) -> Self {
         let analyses = analyses.into_iter().collect::<Vec<_>>();
+        let global_constants = analyses
+            .iter()
+            .flat_map(|analysis| analysis.global_string_constants.iter())
+            .fold(
+                std::collections::HashMap::<&str, Vec<&str>>::new(),
+                |mut constants, (name, value)| {
+                    constants.entry(name).or_default().push(value);
+                    constants
+                },
+            );
         Self {
             threaded_functions: analyses
                 .iter()
@@ -166,8 +251,33 @@ impl Workspace {
                 .collect(),
             registered_signals: analyses
                 .iter()
-                .flat_map(|analysis| analysis.registered_signals.iter().cloned())
+                .flat_map(|analysis| {
+                    analysis.registered_signals.iter().cloned().chain(
+                        analysis
+                            .registered_signal_constants
+                            .iter()
+                            .flat_map(|name| {
+                                // A file-level constant shadows a global one of the same name.
+                                let local = analysis
+                                    .string_constants
+                                    .iter()
+                                    .filter(|(local, _)| local == name)
+                                    .map(|(_, value)| value.as_str())
+                                    .collect::<Vec<_>>();
+                                if local.is_empty() {
+                                    global_constants
+                                        .get(name.as_str())
+                                        .cloned()
+                                        .unwrap_or_default()
+                                } else {
+                                    local
+                                }
+                            })
+                            .map(|value| value.to_string()),
+                    )
+                })
                 .collect(),
+            always_waiting_functions: always_waiting_functions(&analyses),
             emitted_signals: analyses
                 .iter()
                 .flat_map(|analysis| {
@@ -199,6 +309,13 @@ impl Workspace {
         }
     }
 
+    fn signal_is_registered(&self, signal: &str, options: &LintOptions) -> bool {
+        is_engine_signal(signal)
+            || vanilla_signals::is_vanilla_signal(signal)
+            || options.known_signals.contains(signal)
+            || self.registered_signals.contains(signal)
+    }
+
     pub fn diagnostics(&self, analysis: &Analysis) -> Vec<Diagnostic> {
         self.diagnostics_with_options(analysis, LintOptions::default())
     }
@@ -213,7 +330,13 @@ impl Workspace {
             analysis
                 .candidates
                 .iter()
-                .filter(|candidate| self.threaded_functions.contains(&candidate.function))
+                .filter(|candidate| {
+                    self.threaded_functions.contains(&candidate.function)
+                        && !candidate
+                            .callees
+                            .iter()
+                            .any(|callee| self.always_waiting_functions.contains(callee))
+                })
                 .map(|candidate| Diagnostic {
                     range: candidate.range.clone(),
                     rule: THREADED_LOOP_RULE,
@@ -226,10 +349,9 @@ impl Workspace {
         );
         let mut reported_signals = HashSet::new();
         diagnostics.extend(analysis.signal_uses.iter().filter_map(|use_| {
-            if is_engine_signal(&use_.name)
+            if self.signal_is_registered(&use_.name, &options)
                 || !self.emitted_signals.contains(&use_.name)
                 || !self.consumed_signals.contains(&use_.name)
-                || self.registered_signals.contains(&use_.name)
                 || !reported_signals.insert(use_.name.as_str())
             {
                 return None;
@@ -322,6 +444,39 @@ fn is_advisory_rule(rule: &str) -> bool {
     )
 }
 
+/// Functions every definition of which suspends the calling thread, either directly or by
+/// unconditionally calling another such function. Recursion without a wait does not count.
+fn always_waiting_functions(analyses: &[&Analysis]) -> HashSet<String> {
+    let mut summaries = std::collections::HashMap::<&str, Vec<&WaitSummary>>::new();
+    for (name, summary) in analyses
+        .iter()
+        .flat_map(|analysis| analysis.wait_summaries.iter())
+    {
+        summaries.entry(name).or_default().push(summary);
+    }
+    let mut waiting = HashSet::new();
+    loop {
+        let newly_waiting = summaries
+            .iter()
+            .filter(|(name, _)| !waiting.contains(**name))
+            .filter(|(_, summaries)| {
+                summaries.iter().all(|summary| {
+                    summary.waits
+                        || summary
+                            .callees
+                            .iter()
+                            .any(|callee| waiting.contains(callee.as_str()))
+                })
+            })
+            .map(|(name, _)| name.to_string())
+            .collect::<Vec<_>>();
+        if newly_waiting.is_empty() {
+            return waiting;
+        }
+        waiting.extend(newly_waiting);
+    }
+}
+
 fn is_engine_signal(signal: &str) -> bool {
     signal == "OnDestroy"
 }
@@ -381,6 +536,9 @@ fn json_strings(source: &str) -> Vec<(String, Range<usize>)> {
 pub fn analyze(source: &str) -> Result<Analysis, String> {
     let tokens = sqparse::tokenize(source, sqparse::Flavor::SquirrelRespawn)
         .map_err(|error| error.display(source, Some("Lexer error")).to_string())?;
+    if sqfmt_lib::excessive_nesting(&tokens).is_some() {
+        return Err(sqfmt_lib::nesting_error());
+    }
     let ast = sqparse::parse(&tokens, sqparse::Flavor::SquirrelRespawn).map_err(|error| {
         error
             .display(source, &tokens, Some("Parse error"))
@@ -405,15 +563,44 @@ pub fn is_valid_identifier(value: &str) -> bool {
 
 /// Collects the lint facts from statements that have already been parsed.
 pub fn analyze_statements(statements: &[&Statement<'_>]) -> Analysis {
+    let statements = shallow_statements(statements);
+    let statements = statements.as_slice();
     let mut analysis = collect_analysis(statements);
     rules::analyze(None, statements, &mut analysis);
     analysis
+}
+
+/// The top-level statements shallow enough for the recursive passes; deeper ones are skipped.
+pub(crate) fn shallow_statements<'a, 's>(
+    statements: &[&'a Statement<'s>],
+) -> Vec<&'a Statement<'s>> {
+    statements
+        .iter()
+        .copied()
+        .filter(|statement| !sqfmt_lib::exceeds_depth(&statement.ty, MAX_ANALYSIS_DEPTH))
+        .collect()
 }
 
 fn collect_analysis(statements: &[&Statement<'_>]) -> Analysis {
     let mut analysis = Analysis::default();
     for statement in statements {
         visit_statement(statement, &mut analysis);
+        // Only file-level constants are visible where another file registers a signal.
+        match &statement.ty {
+            StatementType::Const(constant) => {
+                if let Some(constant) = string_constant(constant) {
+                    analysis.string_constants.push(constant);
+                }
+            }
+            StatementType::Global(global) => {
+                if let GlobalDefinition::Const(constant) = &global.definition
+                    && let Some(constant) = string_constant(constant)
+                {
+                    analysis.global_string_constants.push(constant);
+                }
+            }
+            _ => {}
+        }
     }
     analysis
 }
@@ -424,6 +611,8 @@ pub fn analyze_statements_with_tokens(
     statements: &[&Statement<'_>],
     tokens: &[&Token<'_>],
 ) -> Analysis {
+    let statements = shallow_statements(statements);
+    let statements = statements.as_slice();
     let mut analysis = collect_analysis(statements);
     rules::analyze(Some(source), statements, &mut analysis);
     analysis.suppressions = lint_suppressions(source, tokens);
@@ -587,6 +776,11 @@ fn visit_statement_type(statement: &StatementType<'_>, analysis: &mut Analysis) 
     }
 }
 
+fn string_constant(statement: &ConstDefinitionStatement<'_>) -> Option<(String, String)> {
+    rules::string_literal(&statement.initializer.value)
+        .map(|value| (statement.name.value.to_string(), value.to_string()))
+}
+
 fn visit_function_definition(
     name: Option<&str>,
     definition: &FunctionDefinition<'_>,
@@ -594,6 +788,9 @@ fn visit_function_definition(
 ) {
     if let Some(name) = name {
         find_bad_loops(&definition.body, name, &mut analysis.candidates);
+        let mut summary = WaitSummary::default();
+        straight_line_wait(&definition.body, &mut summary);
+        analysis.wait_summaries.push((name.to_string(), summary));
     }
     visit_statement_type(&definition.body, analysis);
 }
@@ -684,10 +881,80 @@ fn record_loop(
     candidates: &mut Vec<Candidate>,
 ) {
     if !contains_reachable_wait(body) && !contains_reachable_exit(body, true) {
+        let mut summary = WaitSummary::default();
+        straight_line_wait(body, &mut summary);
         candidates.push(Candidate {
             function: function.to_string(),
             range: token.range.clone(),
+            callees: summary.callees,
         });
+    }
+}
+
+/// Reads a body's leading straight-line statements: those every run executes before reaching
+/// any branch, loop, `continue`, `return` or other compound statement. Records whether one of them
+/// waits, and the plain function names they call before that. Returns whether the walk got past
+/// the whole statement.
+fn straight_line_wait(statement: &StatementType<'_>, summary: &mut WaitSummary) -> bool {
+    match statement {
+        StatementType::Block(block) => block
+            .statements
+            .iter()
+            .all(|statement| straight_line_wait(&statement.ty, summary)),
+        StatementType::Wait(_)
+        | StatementType::WaitThread(_)
+        | StatementType::WaitThreadSolo(_) => {
+            summary.waits = true;
+            false
+        }
+        StatementType::Expression(statement) => {
+            if is_wait_call(&statement.value) {
+                summary.waits = true;
+                return false;
+            }
+            if expression_contains_wait(&statement.value) {
+                // It may wait, such as behind `&&`; nothing after it is certain either way.
+                return false;
+            }
+            if let Expression::Call(call) = &*statement.value
+                && let Expression::Var(_) | Expression::RootVar(_) = &*call.function
+                && let Some(name) = called_expression_name(&call.function)
+            {
+                summary.callees.push(name.to_string());
+            }
+            true
+        }
+        StatementType::VarDefinition(statement) => {
+            let initializers = statement
+                .definitions
+                .items
+                .iter()
+                .map(|(definition, _)| definition)
+                .chain([&*statement.definitions.last_item])
+                .filter_map(|definition| definition.initializer.as_ref());
+            for initializer in initializers {
+                if is_wait_call(&initializer.value) {
+                    summary.waits = true;
+                    return false;
+                }
+                if expression_contains_wait(&initializer.value) {
+                    return false;
+                }
+            }
+            true
+        }
+        StatementType::Empty(_) | StatementType::Const(_) => true,
+        _ => false,
+    }
+}
+
+/// A call that always runs and waits: `Wait...()` or `FlagWait...()`, possibly parenthesized.
+fn is_wait_call(expression: &Expression<'_>) -> bool {
+    match expression {
+        Expression::Parens(expression) => is_wait_call(&expression.value),
+        Expression::Call(call) => called_expression_name(&call.function)
+            .is_some_and(|name| name.starts_with("Wait") || name.starts_with("FlagWait")),
+        _ => false,
     }
 }
 
@@ -932,7 +1199,7 @@ fn expression_contains_wait(expression: &Expression<'_>) -> bool {
     match expression {
         Expression::Call(expression) => {
             called_expression_name(&expression.function)
-                .is_some_and(|name| name.starts_with("Wait"))
+                .is_some_and(|name| name.starts_with("Wait") || name.starts_with("FlagWait"))
                 || expression_contains_wait(&expression.function)
                 || expression
                     .arguments
@@ -1021,8 +1288,8 @@ fn called_expression_name<'s>(expression: &Expression<'s>) -> Option<&'s str> {
 mod tests {
     use super::{
         DUPLICATE_SWITCH_CASE_RULE, Diagnostic, EMPTY_ELSE_RULE, ENTITY_USE_AFTER_YIELD_RULE,
-        LintOptions, NO_EFFECT_EXPRESSION_RULE, THREAD_IN_POLLING_LOOP_RULE, UNREACHABLE_CODE_RULE,
-        WAIT_ZERO_RULE, analyze, diagnostics, diagnostics_with_options,
+        LintOptions, NO_EFFECT_EXPRESSION_RULE, RULES, THREAD_IN_POLLING_LOOP_RULE,
+        UNREACHABLE_CODE_RULE, WAIT_ZERO_RULE, analyze, diagnostics, diagnostics_with_options,
     };
 
     fn lint(sources: &[&str]) -> Vec<String> {
@@ -1041,6 +1308,33 @@ mod tests {
         .flatten()
         .map(|diagnostic| diagnostic.message)
         .collect()
+    }
+
+    #[test]
+    fn rule_list_matches_documented_rules() {
+        let mut documented = include_str!("../../docs/linter.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("### `")?.strip_suffix('`'))
+            .collect::<Vec<_>>();
+        let mut rules = RULES.to_vec();
+        documented.sort_unstable();
+        rules.sort_unstable();
+        assert_eq!(rules, documented);
+    }
+
+    #[test]
+    fn reports_unknown_rule_selectors() {
+        let options = LintOptions {
+            select: Some(["ALL".to_string(), "wait-zero".to_string()].into()),
+            extend_select: ["unused-variabel".to_string()].into(),
+            extend_ignore: ["no-such-rule".to_string(), "empty-else".to_string()].into(),
+            ..LintOptions::default()
+        };
+
+        assert_eq!(
+            options.unknown_selectors(),
+            vec!["no-such-rule", "unused-variabel"]
+        );
     }
 
     #[test]
@@ -1474,6 +1768,22 @@ void function Poll() {
     }
 
     #[test]
+    fn accepts_threaded_loop_with_flag_wait_call() {
+        let messages = lint(&[r#"
+thread Poll( "ready" )
+
+void function Poll( string flag ) {
+	while ( true ) {
+		FlagWait( flag )
+		FlagWaitClear( flag )
+	}
+}
+"#]);
+
+        assert!(messages.is_empty());
+    }
+
+    #[test]
     fn accepts_threaded_loop_with_wait_statement() {
         let messages = lint(&[r#"
 thread Poll()
@@ -1521,6 +1831,95 @@ void function Poll() {
             },
             &[("threaded-loop-without-wait", 1, "for")],
         );
+    }
+
+    #[test]
+    fn accepts_threaded_loop_calling_function_that_always_waits() {
+        let messages = lint(&[
+            r#"
+thread Poll()
+
+void function Poll() {
+	while ( true ) {
+		Tick()
+	}
+}
+"#,
+            r#"
+void function Tick() {
+	Pause()
+}
+
+void function Pause() {
+	WaitFrame()
+}
+"#,
+        ]);
+
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn reports_threaded_loop_calling_function_that_may_return_early() {
+        let messages = lint(&[r#"
+thread Poll()
+
+void function Poll() {
+	while ( true ) {
+		Tick()
+	}
+}
+
+void function Tick() {
+	if ( IsReady() )
+		return
+	Recurse()
+}
+
+void function Recurse() {
+	Recurse()
+}
+"#]);
+
+        assert_eq!(messages.len(), 1, "{messages:?}");
+    }
+
+    #[test]
+    fn calls_that_only_may_wait_do_not_count() {
+        for body in [
+            // A conditional wait does not make the callee always wait.
+            "while ( true ) {\n\t\tMaybe( false )\n\t}",
+            // `continue` can skip the waiting call.
+            "while ( true ) {\n\t\tif ( skip )\n\t\t\tcontinue\n\t\tPause()\n\t}",
+            // A short-circuited wait does not always run.
+            "while ( true ) {\n\t\tShortCircuit()\n\t}",
+            // A method call is not the global function of the same name.
+            "local t = { Pause = function() {} }\n\twhile ( true ) {\n\t\tt.Pause()\n\t}",
+        ] {
+            let messages = lint(&[&format!(
+                r#"
+thread Poll()
+
+void function Poll() {{
+	{body}
+}}
+
+void function Maybe( bool yes ) {{
+	if ( yes )
+		wait 1
+}}
+
+void function Pause() {{
+	WaitFrame()
+}}
+
+void function ShortCircuit() {{
+	bool ready = false && WaitReady()
+}}
+"#
+            )]);
+            assert_eq!(messages.len(), 1, "{body}: {messages:?}");
+        }
     }
 
     #[test]
@@ -1815,6 +2214,92 @@ void function Poll() {
         ]);
 
         assert!(!rules.contains(&"unregistered-signal"));
+    }
+
+    #[test]
+    fn accepts_signal_registered_through_string_constant() {
+        let rules = lint_rules(&[
+            r#"
+const string CUSTOM_DONE = "CustomDone"
+void function Init() { RegisterSignal( CUSTOM_DONE ) }
+"#,
+            r#"void function Send( entity ent ) { Signal( ent, "CustomDone" ) }"#,
+            r#"void function Receive( entity ent ) { WaitSignal( ent, "CustomDone" ) }"#,
+        ]);
+
+        assert!(!rules.contains(&"unregistered-signal"));
+    }
+
+    #[test]
+    fn function_local_constants_do_not_resolve_registrations() {
+        let rules = lint_rules(&[
+            r#"
+void function Init() {
+	const string DONE = "Alpha"
+	RegisterSignal( DONE )
+}
+"#,
+            r#"void function Send( entity ent ) { Signal( ent, "Alpha" ) }"#,
+            r#"void function Receive( entity ent ) { WaitSignal( ent, "Alpha" ) }"#,
+        ]);
+
+        assert!(rules.contains(&"unregistered-signal"));
+    }
+
+    #[test]
+    fn file_level_constants_stay_in_their_file() {
+        let rules = lint_rules(&[
+            r#"
+const string DONE = "Alpha"
+void function Init() { RegisterSignal( DONE ) }
+"#,
+            r#"const string DONE = "Bravo""#,
+            r#"void function Send( entity ent ) { Signal( ent, "Bravo" ) }"#,
+            r#"void function Receive( entity ent ) { WaitSignal( ent, "Bravo" ) }"#,
+        ]);
+        assert!(rules.contains(&"unregistered-signal"));
+
+        let rules = lint_rules(&[
+            r#"global const string DONE = "Bravo""#,
+            r#"void function Init() { RegisterSignal( DONE ) }"#,
+            r#"void function Send( entity ent ) { Signal( ent, "Bravo" ) }"#,
+            r#"void function Receive( entity ent ) { WaitSignal( ent, "Bravo" ) }"#,
+        ]);
+        assert!(!rules.contains(&"unregistered-signal"));
+    }
+
+    #[test]
+    fn accepts_vanilla_and_known_signals() {
+        let sources = [
+            r#"void function Send( entity ent ) { Signal( ent, "OnDeath" ); Signal( ent, "ProjectSignal" ) }"#,
+            r#"void function Receive( entity ent ) { WaitSignal( ent, "OnDeath" ); WaitSignal( ent, "ProjectSignal" ) }"#,
+        ];
+        let analyses = sources
+            .iter()
+            .map(|source| analyze(source).unwrap())
+            .collect::<Vec<_>>();
+        let rules = |options| {
+            diagnostics_with_options(&analyses, options)
+                .into_iter()
+                .flatten()
+                .map(|diagnostic| diagnostic.message)
+                .collect::<Vec<_>>()
+        };
+
+        let unknown = rules(LintOptions::default());
+        assert_eq!(unknown.len(), 2, "{unknown:?}");
+        assert!(
+            unknown
+                .iter()
+                .all(|message| message.contains("ProjectSignal"))
+        );
+        assert!(
+            rules(LintOptions {
+                known_signals: ["ProjectSignal".to_string()].into(),
+                ..LintOptions::default()
+            })
+            .is_empty()
+        );
     }
 
     #[test]

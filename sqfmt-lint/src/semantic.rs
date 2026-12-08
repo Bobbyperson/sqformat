@@ -364,7 +364,7 @@ pub fn analyze(source: &str) -> SemanticDocument {
 /// Analyzes statements a caller already recovered, so one tokenization and parse can serve
 /// diagnostics, symbols, semantics, and tokens together.
 pub fn analyze_statements(source: &str, statements: &[&Statement<'_>]) -> SemanticDocument {
-    let statements = statements.to_vec();
+    let statements = crate::shallow_statements(statements);
     let mut analyzer = Analyzer {
         document: SemanticDocument::default(),
         scopes: vec![Scope {

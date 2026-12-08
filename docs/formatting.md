@@ -7,7 +7,7 @@ Examples use the default settings. The formatter searches the current directory 
 ```toml
 column_limit = 160
 indent_style = "tab" # "tab" or "space"
-indent_width = 4
+indent_width = 4 # integer from 1 through 16
 
 spaces_in_expr_brackets = true
 array_spaces = true
@@ -20,6 +20,17 @@ The file can also contain a `[lint]` rule-selection table; see the
 [linter documentation](linter.md#rule-selection).
 
 Run `sqformat --help` for the corresponding command-line options.
+
+A leading UTF-8 BOM is preserved. Generated line breaks use the input's dominant
+line ending: CRLF when it outnumbers LF, otherwise LF (including ties and files
+without line breaks). String literal contents and disabled regions retain their
+original bytes, even in mixed-ending files. Non-finite floating-point literals
+are rejected rather than rewritten as identifiers such as `inf`.
+
+In-place writes use a synced temporary sibling and atomic rename; a failure
+before replacement leaves the original file untouched. Unreadable directories
+or source files, including files that are not valid UTF-8, cause a nonzero exit
+status in normal mode and in `--check` mode.
 
 ---
 
@@ -80,7 +91,19 @@ void function Foo()
 
 ## Semicolons
 
-Semicolons are **removed**. Do not rely on them in formatted output.
+Optional semicolons are **removed**. Semicolons needed to keep the next statement
+from continuing an expression (for example, before `(`, `[` or unary `-`) are
+preserved. A `;` used as an empty control-flow body (`if`, `else`, `while`,
+`for`, `foreach`, `do`) is kept on its own indented line, so formatting cannot
+move the next statement into an originally empty body. Empty function bodies
+become empty Allman blocks, and existing `{ }` bodies stay blocks.
+
+```squirrel
+if ( IsValid( ent ) )
+	;
+else
+	Assert( false )
+```
 
 ```squirrel
 // input
@@ -194,6 +217,10 @@ Multi-line arrays indent each element:
 ]
 ```
 
+With `array_multiline_commas = false`, optional commas are omitted, but commas
+needed to distinguish adjacent elements are retained (for example before a
+negative value, parenthesized expression, nested array, or vector).
+
 ---
 
 ## Generic Type Brackets
@@ -237,6 +264,9 @@ Assignment operators (`=`, `+=`, `-=`, `*=`, `/=`, `%=`, etc.) also get spaces o
 -offset
 ++count
 ```
+
+A separator is retained between adjacent same-sign unary operators when needed
+to preserve their tokens: `- -x` must not become the decrement expression `--x`.
 
 **Keyword prefixes** (`typeof`, `clone`, `delete`) have a space:
 
@@ -289,6 +319,9 @@ No spaces around `.`:
 file.gameModeScoreBarUpdateRules( file.gamestate_info )
 player.GetOrigin()
 ```
+
+Numeric receivers keep a space before the dot, as in `1 .tostring()`, so the
+dot cannot be consumed as part of the number.
 
 When a chain of member accesses overflows, it can break before `.`:
 
@@ -365,7 +398,12 @@ if(x){ KeepExactly(  this ); }
 ```
 
 The disabled source must still be valid Squirrel because sqformat parses the
-whole file before formatting it.
+whole file before formatting it. The directives only count as real `//`
+comments, so the same text inside a `/* */` comment or a string is ignored. If
+the regions cannot be found again in the formatted output, formatting fails
+with an error instead of formatting the code they cover. Directive comments stay
+on standalone lines and are never word-wrapped. The complete directive sequence
+and whether each region has a closing marker must match before restoration.
 
 ---
 

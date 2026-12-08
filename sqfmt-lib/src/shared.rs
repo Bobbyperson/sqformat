@@ -22,9 +22,13 @@ pub fn optional_separator<'s>(
     separator_token: Option<&'s Token<'s>>,
     fallback_tag: &'static str,
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
-    cond_or(
-        is_required,
-        token_or_tag(separator_token, fallback_tag),
-        opt(separator_token, discard_token),
-    )
+    move |i: Writer| {
+        let required = is_required
+            || separator_token.is_some_and(|token| i.needs_separator(token.range.start));
+        cond_or(
+            required,
+            token_or_tag(separator_token, fallback_tag),
+            opt(separator_token, discard_token),
+        )(i)
+    }
 }

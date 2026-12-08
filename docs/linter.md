@@ -88,6 +88,7 @@ Lint rules can be selected with a Ruff-style table in `.sqformat.toml`:
 select = ["ALL"]
 extend-select = ["thread-spawned-inside-polling-loop"]
 extend-ignore = ["wait-zero"]
+known-signals = ["RodeoOver", "RegenAmmo"]
 ```
 
 `select` replaces the default rule selection when present. `extend-select` adds
@@ -95,7 +96,9 @@ rules to either that selection or the defaults, and is the usual way to enable
 individual advisory rules. `extend-ignore` removes rules and takes precedence
 over both selection settings and `--advisory-lints`. Selectors are exact rule IDs,
 with the special selector `ALL` matching every current and future rule. Unknown IDs
-have no effect. With no `[lint]` table, all default rules remain enabled and advisory
+are reported as a warning and otherwise have no effect. `known-signals` lists
+signals registered in scripts that are not being linted, such as unmodified
+vanilla files, so `unregistered-signal` accepts them. With no `[lint]` table, all default rules remain enabled and advisory
 rules remain disabled.
 
 ### Suppressing a diagnostic
@@ -310,6 +313,13 @@ while ( true ) {
 }
 ```
 
+A wait is a `wait`, `waitthread`, or `waitthreadsolo` statement, or a call to a
+function whose name starts with `Wait` or `FlagWait`. A loop also counts as
+waiting when its body calls a function that always waits, as a plain statement
+(`Name()`, not a method call) before any branch, loop, `continue`, or `return`.
+A function always waits when every definition of it reaches a wait, or a call to
+another such function, the same way.
+
 Threaded-function discovery is project-wide: a `thread Name()` declaration in
 one file also marks `void function Name()` in another selected file.
 
@@ -426,8 +436,8 @@ The check targets direct `find()` calls in boolean contexts, including `!`,
 
 **Default; project-wide.** Reports a custom literal signal used by
 `Signal`, `EndSignal`, or `WaitSignal` when the selected workspace has no
-matching `RegisterSignal` call. The engine-provided `OnDestroy` signal is
-excluded. A signal must be observed as both emitted and consumed before this
+matching `RegisterSignal` call. The engine-provided `OnDestroy` signal and the
+signals vanilla Titanfall 2 scripts register (such as `OnDeath`) are excluded. A signal must be observed as both emitted and consumed before this
 check reports it. At most one diagnostic is reported for each signal in each
 file.
 
@@ -442,8 +452,11 @@ Signal(ent, "CustomDone")
 WaitSignal(ent, "CustomDone")
 ```
 
-Only literal signal names are indexed. Dynamic names, nonstandard registration
-wrappers, and signals in files that were not selected are not resolved.
+Signal names are indexed when they are string literals, or when
+`RegisterSignal` is passed a `const string` declared in the same file, or a
+`global const string` declared in any selected file. Other dynamic names, nonstandard registration wrappers, and
+signals in files that were not selected are not resolved; list those under
+`known-signals` in the `[lint]` table.
 
 ### `remote-function-contract-mismatch`
 

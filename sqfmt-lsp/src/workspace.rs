@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sqformat_lsp::{
     DeclarationKind, LoadOrder, OwnedDeclaration, OwnedDocumentSymbol, OwnedSignature, ScriptEntry,
@@ -49,6 +50,7 @@ pub struct IndexedFile {
     symbols: Vec<OwnedDocumentSymbol>,
     semantic: SemanticDocument,
     lint: sqfmt_lint::Analysis,
+    analysis_diagnostics: Vec<Diagnostic>,
 }
 
 impl IndexedFile {
@@ -63,36 +65,112 @@ impl IndexedFile {
             symbols,
             semantic,
             lint,
+            analysis_diagnostics: Vec::new(),
         }
     }
 
-    pub fn read(uri: &Uri) -> Option<Self> {
-        let path = uri.to_file_path()?;
-        let source = std::fs::read_to_string(path).ok()?;
+    pub fn read(uri: &Uri) -> std::io::Result<Self> {
+        let path = uri.to_file_path().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file URI")
+        })?;
+        if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let source = std::fs::read_to_string(path)?;
         // Indexed files retain enough analysis for workspace diagnostics and lookups.
         let analysis = analyze_document(&source);
-        Some(Self::new(
-            source,
-            analysis.symbols,
-            analysis.semantic,
-            analysis.lint,
-        ))
+        let diagnostics = if analysis.analysis_limited {
+            analysis.syntax_diagnostics(&source)
+        } else {
+            Vec::new()
+        };
+        let mut file = Self::new(source, analysis.symbols, analysis.semantic, analysis.lint);
+        file.analysis_diagnostics = diagnostics;
+        Ok(file)
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceIndex {
+    revision: u64,
+    scan_revision: u64,
+    file_revisions: HashMap<Uri, u64>,
     folders: Vec<WorkspaceFolder>,
     api_source_roots: Vec<PathBuf>,
     api_files: HashSet<Uri>,
     api_manifests: HashSet<Uri>,
-    files: HashMap<Uri, IndexedFile>,
+    /// Shared so a snapshot of the index for a background pass does not copy every file.
+    files: HashMap<Uri, Arc<IndexedFile>>,
     /// Scripts a `mod.json` describes, by the file they name.
     scripts: HashMap<Uri, ScriptEntry>,
     manifests: HashMap<Uri, String>,
 }
 
+/// The workspace-wide lint tables, built once per diagnostic pass and shared by every document
+/// that pass checks.
+pub struct DiagnosticTables<'a> {
+    lint: sqfmt_lint::Workspace,
+    semantic: sqfmt_lint::SemanticWorkspace<'a, Uri>,
+}
+
+/// Lint settings by config file, each file read once per diagnostic pass. A config that cannot
+/// be read, or that names rules that do not exist, leaves a message for the server to log.
+#[derive(Debug, Default)]
+pub struct LintConfigs {
+    configs: HashMap<Option<PathBuf>, sqfmt_lib::config::LintConfig>,
+    pub messages: Vec<String>,
+}
+
 impl WorkspaceIndex {
+    pub fn scan_revision(&self) -> u64 {
+        self.scan_revision
+    }
+
+    /// Never replace disk/folder mutations committed since this scan started. The caller
+    /// restores current open buffers. Pending reads keep their tickets across the commit.
+    pub fn commit_scan(&mut self, revision: u64, mut scanned: Self) -> bool {
+        if self.scan_revision != revision {
+            return false;
+        }
+        scanned.revision = self.revision + 1;
+        scanned.scan_revision = revision + 1;
+        scanned.file_revisions = self.file_revisions.clone();
+        *self = scanned;
+        true
+    }
+
+    pub fn begin_file_change(&mut self, uri: &Uri) -> u64 {
+        self.revision += 1;
+        self.file_revisions.insert(uri.clone(), self.revision);
+        self.revision
+    }
+
+    pub fn apply_file_change(
+        &mut self,
+        uri: Uri,
+        revision: u64,
+        file: Option<IndexedFile>,
+    ) -> bool {
+        if self.file_revisions.get(&uri) != Some(&revision) {
+            return false;
+        }
+        match file {
+            Some(file) => self.insert(uri, file),
+            None => self.remove(&uri),
+        }
+        true
+    }
+
+    pub fn diagnostic_tables(&self) -> DiagnosticTables<'_> {
+        DiagnosticTables {
+            lint: sqfmt_lint::Workspace::new(self.files.values().map(|file| &file.lint)),
+            semantic: self.semantic_workspace(),
+        }
+    }
+
     fn semantic_workspace(&self) -> sqfmt_lint::SemanticWorkspace<'_, Uri> {
         sqfmt_lint::SemanticWorkspace::new(self.files.iter().map(|(uri, file)| {
             sqfmt_lint::SemanticFile {
@@ -106,14 +184,13 @@ impl WorkspaceIndex {
     /// Runs the semantic rule set once for an open document and attaches duplicate locations.
     pub fn semantic_diagnostics(
         &self,
+        tables: &DiagnosticTables<'_>,
         uri: &Uri,
         source: &str,
         semantic: &SemanticDocument,
         options: &sqfmt_lint::LintOptions,
     ) -> Vec<Diagnostic> {
-        let mut raw = self
-            .semantic_workspace()
-            .diagnostics_with_document(uri, semantic);
+        let mut raw = tables.semantic.diagnostics_with_document(uri, semantic);
         raw.retain(|diagnostic| options.enables(diagnostic.rule));
         if let Some(file) = self.files.get(uri) {
             file.lint.retain_unsuppressed(&mut raw);
@@ -144,12 +221,16 @@ impl WorkspaceIndex {
         diagnostics
     }
 
-    pub fn lint_diagnostics(&self, uri: &Uri, options: sqfmt_lint::LintOptions) -> Vec<Diagnostic> {
+    pub fn lint_diagnostics(
+        &self,
+        tables: &DiagnosticTables<'_>,
+        uri: &Uri,
+        options: sqfmt_lint::LintOptions,
+    ) -> Vec<Diagnostic> {
         let Some(file) = self.files.get(uri) else {
             return Vec::new();
         };
-        let workspace = sqfmt_lint::Workspace::new(self.files.values().map(|file| &file.lint));
-        lint_diagnostics_for(file, &workspace, options)
+        lint_diagnostics_for(file, &tables.lint, options)
     }
 
     pub fn lint_options(
@@ -157,8 +238,9 @@ impl WorkspaceIndex {
         uri: &Uri,
         advisory_lints: bool,
         config_file: Option<&Path>,
+        configs: &mut LintConfigs,
     ) -> sqfmt_lint::LintOptions {
-        configured_lint_options(uri, advisory_lints, config_file, &mut HashMap::new())
+        configured_lint_options(uri, advisory_lints, config_file, configs)
     }
 
     fn indexed_semantic_diagnostics(
@@ -196,10 +278,12 @@ impl WorkspaceIndex {
     }
 
     pub fn set_folders(&mut self, folders: Vec<WorkspaceFolder>) {
+        self.scan_revision += 1;
         self.folders = folders;
     }
 
     pub fn set_api_source_roots(&mut self, mut roots: Vec<PathBuf>) {
+        self.scan_revision += 1;
         roots.retain(|root| root.is_absolute());
         roots.sort();
         roots.dedup();
@@ -207,6 +291,7 @@ impl WorkspaceIndex {
     }
 
     pub fn add_folders(&mut self, folders: Vec<WorkspaceFolder>) {
+        self.scan_revision += 1;
         for folder in folders {
             if !self
                 .folders
@@ -219,6 +304,7 @@ impl WorkspaceIndex {
     }
 
     pub fn remove_folders(&mut self, folders: &[WorkspaceFolder]) {
+        self.scan_revision += 1;
         let removed: Vec<_> = folders
             .iter()
             .filter_map(|folder| folder.uri.to_file_path())
@@ -239,18 +325,32 @@ impl WorkspaceIndex {
         });
         self.api_manifests
             .retain(|uri| self.manifests.contains_key(uri));
+        self.file_revisions.retain(|uri, _| {
+            uri.to_file_path()
+                .is_none_or(|path| !removed.iter().any(|root| path.starts_with(root.as_ref())))
+        });
     }
 
     pub fn insert(&mut self, uri: Uri, file: IndexedFile) {
+        self.scan_revision += 1;
+        self.insert_open_document(uri, file);
+    }
+
+    /// Open buffers are restored after every scan, so typing must not continually restart
+    /// a slow workspace scan. File tickets still advance to invalidate older disk reads.
+    pub fn insert_open_document(&mut self, uri: Uri, file: IndexedFile) {
+        self.begin_file_change(&uri);
         if self.is_api_uri(&uri) {
             self.api_files.insert(uri.clone());
         } else {
             self.api_files.remove(&uri);
         }
-        self.files.insert(uri, file);
+        self.files.insert(uri, Arc::new(file));
     }
 
     pub fn remove(&mut self, uri: &Uri) {
+        self.scan_revision += 1;
+        self.begin_file_change(uri);
         self.api_files.remove(uri);
         self.files.remove(uri);
     }
@@ -265,19 +365,21 @@ impl WorkspaceIndex {
         advisory_lints: bool,
         config_file: Option<&Path>,
         open_files: &HashSet<Uri>,
+        configs: &mut LintConfigs,
     ) -> Vec<(Uri, Vec<Diagnostic>)> {
-        let workspace = sqfmt_lint::Workspace::new(self.files.values().map(|file| &file.lint));
-        let semantic_workspace = self.semantic_workspace();
-        let mut configs = HashMap::new();
+        let DiagnosticTables {
+            lint: workspace,
+            semantic: semantic_workspace,
+        } = self.diagnostic_tables();
         let mut publications = self
             .files
             .iter()
             .filter(|(uri, _)| !self.api_files.contains(*uri))
             .filter(|(uri, _)| !open_files.contains(*uri))
             .filter_map(|(uri, file)| {
-                let options =
-                    configured_lint_options(uri, advisory_lints, config_file, &mut configs);
-                let mut diagnostics = lint_diagnostics_for(file, &workspace, options.clone());
+                let options = configured_lint_options(uri, advisory_lints, config_file, configs);
+                let mut diagnostics = file.analysis_diagnostics.clone();
+                diagnostics.extend(lint_diagnostics_for(file, &workspace, options.clone()));
                 diagnostics.truncate(MAX_LINT_DIAGNOSTICS);
                 diagnostics.extend(
                     self.indexed_semantic_diagnostics(uri, file, &semantic_workspace, &options)
@@ -293,7 +395,7 @@ impl WorkspaceIndex {
                 .filter(|(uri, _)| !self.api_manifests.contains(*uri))
                 .filter_map(|(uri, source)| {
                     let options =
-                        configured_lint_options(uri, advisory_lints, config_file, &mut configs);
+                        configured_lint_options(uri, advisory_lints, config_file, configs);
                     let diagnostics = workspace
                         .manifest_diagnostics(source)
                         .into_iter()
@@ -335,10 +437,8 @@ impl WorkspaceIndex {
         let mut roots = workspace_roots.clone();
         roots.extend(self.api_source_roots.iter().cloned());
         self.files.retain(|uri, _| {
-            uri.to_file_path().is_none_or(|path| {
-                !roots.iter().any(|root| path.starts_with(root))
-                    || path.is_file() && is_squirrel_file(&path)
-            })
+            uri.to_file_path()
+                .is_none_or(|path| !roots.iter().any(|root| path.starts_with(root)))
         });
         self.api_files.clear();
         self.api_manifests.clear();
@@ -359,6 +459,7 @@ impl WorkspaceIndex {
 
     /// Rereads every manifest, for when one changed on disk.
     pub fn rescan_manifests(&mut self) {
+        self.scan_revision += 1;
         let mut workspace_manifests = Vec::new();
         for root in self
             .folders
@@ -581,14 +682,25 @@ impl WorkspaceIndex {
     }
 
     /// The kind an exported name is declared with, when every declaration agrees.
-    pub fn global_declaration_kind(&self, name: &str) -> Option<DeclarationKind> {
-        unique_value(
-            self.files
-                .values()
-                .flat_map(|file| file.semantic.declarations.iter())
-                .filter(|declaration| declaration.is_global && declaration.name == name)
-                .map(|declaration| declaration.kind),
-        )
+    pub fn global_declaration_kinds(&self) -> HashMap<String, Option<DeclarationKind>> {
+        let mut kinds = HashMap::new();
+        for declaration in self
+            .files
+            .values()
+            .flat_map(|file| &file.semantic.declarations)
+        {
+            if declaration.is_global {
+                kinds
+                    .entry(declaration.name.clone())
+                    .and_modify(|kind| {
+                        if *kind != Some(declaration.kind) {
+                            *kind = None;
+                        }
+                    })
+                    .or_insert(Some(declaration.kind));
+            }
+        }
+        kinds
     }
 
     pub fn globals(&self) -> Vec<WorkspaceDeclaration> {
@@ -779,11 +891,13 @@ impl WorkspaceIndex {
             }
             if file_type.is_dir() {
                 self.scan_directory(&path, manifests);
+            } else if !file_type.is_file() {
+                continue;
             } else if path.file_name().is_some_and(|name| name == "mod.json") {
                 manifests.push(path);
             } else if is_squirrel_file(&path)
                 && let Some(uri) = Uri::from_file_path(&path)
-                && let Some(indexed) = IndexedFile::read(&uri)
+                && let Ok(indexed) = IndexedFile::read(&uri)
             {
                 self.insert(uri, indexed);
             }
@@ -820,7 +934,7 @@ fn collect_manifests(directory: &Path, manifests: &mut Vec<PathBuf>) {
         }
         if file_type.is_dir() {
             collect_manifests(&path, manifests);
-        } else if path.file_name().is_some_and(|name| name == "mod.json") {
+        } else if file_type.is_file() && path.file_name().is_some_and(|name| name == "mod.json") {
             manifests.push(path);
         }
     }
@@ -843,12 +957,6 @@ fn is_squirrel_file(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| matches!(extension, "nut" | "gnut"))
-}
-
-fn unique_value<T: Eq>(values: impl Iterator<Item = T>) -> Option<T> {
-    let mut values = values;
-    let first = values.next()?;
-    values.all(|value| value == first).then_some(first)
 }
 
 fn declaration_owner_matches(
@@ -886,27 +994,46 @@ fn configured_lint_options(
     uri: &Uri,
     advisory_lints: bool,
     config_file: Option<&Path>,
-    configs: &mut HashMap<Option<PathBuf>, sqfmt_lib::config::LintConfig>,
+    configs: &mut LintConfigs,
 ) -> sqfmt_lint::LintOptions {
     let path = config_file.map(Path::to_path_buf).or_else(|| {
         uri.to_file_path()
             .and_then(|path| path.parent().map(Path::to_path_buf))
             .and_then(|directory| sqfmt_lib::config::find(&directory))
     });
-    let configured = configs
-        .entry(path.clone())
-        .or_insert_with(|| {
-            path.and_then(|path| sqfmt_lib::config::FileConfig::read(&path).ok())
-                .map(|config| config.lint)
-                .unwrap_or_default()
-        })
-        .clone();
-    sqfmt_lint::LintOptions {
+    let options = |configured: sqfmt_lib::config::LintConfig| sqfmt_lint::LintOptions {
         advisory: advisory_lints,
         select: configured.select.map(|rules| rules.into_iter().collect()),
         extend_select: configured.extend_select.into_iter().collect(),
         extend_ignore: configured.extend_ignore.into_iter().collect(),
+        known_signals: configured.known_signals.into_iter().collect(),
+    };
+    if let Some(configured) = configs.configs.get(&path) {
+        return options(configured.clone());
     }
+    let configured = match &path {
+        Some(config_path) => match sqfmt_lib::config::FileConfig::read(config_path) {
+            Ok(config) => config.lint,
+            Err(error) => {
+                configs
+                    .messages
+                    .push(format!("{error}; linting with the default rules"));
+                sqfmt_lib::config::LintConfig::default()
+            }
+        },
+        None => sqfmt_lib::config::LintConfig::default(),
+    };
+    configs.configs.insert(path.clone(), configured.clone());
+    let options = options(configured);
+    if let Some(config_path) = &path {
+        for selector in options.unknown_selectors() {
+            configs.messages.push(format!(
+                "{}: unknown lint rule `{selector}`",
+                config_path.display()
+            ));
+        }
+    }
+    options
 }
 
 fn lint_diagnostics(source: &str, diagnostics: Vec<sqfmt_lint::Diagnostic>) -> Vec<Diagnostic> {
@@ -925,4 +1052,139 @@ fn lsp_range(source: &str, range: std::ops::Range<usize>) -> tower_lsp_server::l
         position_at(source, range.start),
         position_at(source, range.end),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Directory(PathBuf);
+
+    impl Directory {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join("review-lsp").join(format!(
+                "workspace-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn folder(&self) -> WorkspaceFolder {
+            WorkspaceFolder {
+                uri: Uri::from_file_path(&self.0).unwrap(),
+                name: "test".into(),
+            }
+        }
+    }
+
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn stale_scans_cannot_restore_deleted_files_or_undo_folder_changes() {
+        let root = Directory::new();
+        let added = Directory::new();
+        let file = root.0.join("ghost.nut");
+        std::fs::write(&file, "void function Ghost() {}\n").unwrap();
+        let uri = Uri::from_file_path(&file).unwrap();
+        let mut workspace = WorkspaceIndex::default();
+        workspace.set_folders(vec![root.folder()]);
+        workspace.scan();
+        let snapshot = workspace.clone();
+        let revision = workspace.scan_revision();
+        std::fs::remove_file(&file).unwrap();
+        workspace.remove(&uri);
+        workspace.add_folders(vec![added.folder()]);
+        assert!(!workspace.commit_scan(revision, snapshot));
+        assert!(workspace.query("Ghost", 100).is_empty());
+        assert!(
+            workspace
+                .folders
+                .iter()
+                .any(|folder| folder.uri == added.folder().uri)
+        );
+        let mut fresh = workspace.clone();
+        let revision = workspace.scan_revision();
+        fresh.scan();
+        assert!(workspace.commit_scan(revision, fresh));
+        assert!(workspace.query("Ghost", 100).is_empty());
+    }
+
+    #[test]
+    fn failed_reads_remove_stale_symbols_and_outdated_reads_cannot_replace_newer_changes() {
+        let root = Directory::new();
+        let path = root.0.join("changed.nut");
+        let uri = Uri::from_file_path(&path).unwrap();
+        std::fs::write(&path, "void function Ghost() {}\n").unwrap();
+        let mut workspace = WorkspaceIndex::default();
+        workspace.insert(uri.clone(), IndexedFile::read(&uri).unwrap());
+        let older = workspace.begin_file_change(&uri);
+        let old_file = IndexedFile::read(&uri).unwrap();
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        let latest = workspace.begin_file_change(&uri);
+        let read = IndexedFile::read(&uri);
+        assert!(read.is_err());
+        assert!(workspace.apply_file_change(uri.clone(), latest, read.ok()));
+        assert!(!workspace.apply_file_change(uri, older, Some(old_file)));
+        assert!(workspace.query("Ghost", 100).is_empty());
+    }
+
+    #[test]
+    fn scans_preserve_pending_read_tickets() {
+        let root = Directory::new();
+        let path = root.0.join("pending.nut");
+        let uri = Uri::from_file_path(&path).unwrap();
+        std::fs::write(&path, "void function New() {}\n").unwrap();
+        let mut workspace = WorkspaceIndex::default();
+        workspace.set_folders(vec![root.folder()]);
+        let ticket = workspace.begin_file_change(&uri);
+        let revision = workspace.scan_revision();
+        let mut scanned = workspace.clone();
+        scanned.scan();
+        assert!(workspace.commit_scan(revision, scanned));
+        assert!(workspace.apply_file_change(uri.clone(), ticket, IndexedFile::read(&uri).ok()));
+        assert_eq!(workspace.query("New", 100).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nonregular_files_and_symlinks_are_never_read_or_indexed() {
+        let root = Directory::new();
+        let socket_path = root.0.join("socket.nut");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        let file = root.0.join("real.nut");
+        std::fs::write(&file, "void function Real() {}\n").unwrap();
+        let symlink = root.0.join("link.nut");
+        std::os::unix::fs::symlink(&file, &symlink).unwrap();
+        assert!(IndexedFile::read(&Uri::from_file_path(&socket_path).unwrap()).is_err());
+        assert!(IndexedFile::read(&Uri::from_file_path(&symlink).unwrap()).is_err());
+        let mut workspace = WorkspaceIndex::default();
+        workspace.set_folders(vec![root.folder()]);
+        assert_eq!(workspace.scan(), 1);
+        assert_eq!(workspace.query("Real", 100).len(), 1);
+    }
+
+    #[test]
+    fn indexing_deep_source_publishes_a_limit_diagnostic() {
+        let root = Directory::new();
+        let path = root.0.join("deep.nut");
+        std::fs::write(
+            &path,
+            format!("local x={}1{}", "(".repeat(4000), ")".repeat(4000)),
+        )
+        .unwrap();
+        let file = IndexedFile::read(&Uri::from_file_path(&path).unwrap()).unwrap();
+        assert!(file.semantic.declarations.is_empty());
+        assert!(
+            file.analysis_diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("nesting limit"))
+        );
+    }
 }

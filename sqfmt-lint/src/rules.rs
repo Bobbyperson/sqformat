@@ -934,6 +934,15 @@ impl Analyzer<'_> {
                 .and_then(|argument| string_literal(&argument.value))
         {
             self.analysis.registered_signals.insert(signal.to_string());
+        } else if name == "RegisterSignal"
+            && let Some(Expression::Var(constant)) = call
+                .arguments
+                .first()
+                .map(|argument| strip_parens(&argument.value))
+        {
+            self.analysis
+                .registered_signal_constants
+                .insert(constant.name.value.to_string());
         }
         if matches!(name, "Signal" | "EndSignal" | "WaitSignal") {
             let first_signal = if matches!(&*call.function, Expression::Property(_)) {
@@ -1230,7 +1239,7 @@ fn strip_parens<'a, 's>(mut expression: &'a Expression<'s>) -> &'a Expression<'s
     expression
 }
 
-fn string_literal<'s>(expression: &Expression<'s>) -> Option<&'s str> {
+pub(crate) fn string_literal<'s>(expression: &Expression<'s>) -> Option<&'s str> {
     match strip_parens(expression) {
         Expression::Literal(literal) => match literal.literal {
             LiteralToken::String(StringToken::Literal(value) | StringToken::Verbatim(value)) => {

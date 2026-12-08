@@ -21,12 +21,15 @@ pub use symbol::{OwnedDocumentSymbol, OwnedWorkspaceSymbol};
 pub use tokens::{LexicalToken, TOKEN_MODIFIERS, TOKEN_TYPES, semantic_tokens};
 
 const MAX_SYNTAX_DIAGNOSTICS: usize = 100;
+/// Bound recursive parser/AST work even for very small, adversarial documents.
+pub const MAX_ANALYSIS_DEPTH: usize = sqfmt_lib::MAX_NESTING_DEPTH;
 
 /// Everything one tokenization and parse of a document produces. Syntax errors are kept as owned
 /// ranges and messages rather than diagnostics, so indexing a file it will never publish for costs
 /// nothing extra.
 #[derive(Debug, Default)]
 pub struct DocumentAnalysis {
+    pub analysis_limited: bool,
     pub symbols: Vec<OwnedDocumentSymbol>,
     pub semantic: SemanticDocument,
     pub lint: sqfmt_lint::Analysis,
@@ -56,6 +59,22 @@ pub fn analyze_document(source: &str) -> DocumentAnalysis {
         .iter()
         .map(|error| (error.range.clone(), error.ty.to_string()))
         .collect::<Vec<_>>();
+    if let Some(range) = tokenization
+        .regions
+        .iter()
+        .find_map(|region| sqfmt_lib::excessive_nesting(&region.tokens))
+    {
+        errors.truncate(MAX_SYNTAX_DIAGNOSTICS - 1);
+        errors.push((
+            range,
+            format!("analysis nesting limit ({MAX_ANALYSIS_DEPTH}) exceeded"),
+        ));
+        return DocumentAnalysis {
+            analysis_limited: true,
+            errors,
+            ..DocumentAnalysis::default()
+        };
+    }
     let mut lexical = Vec::new();
     let parses = tokenization
         .regions
@@ -110,6 +129,7 @@ pub fn analyze_document(source: &str) -> DocumentAnalysis {
         .flat_map(|region| region.tokens.iter().map(|item| &item.token))
         .collect::<Vec<_>>();
     DocumentAnalysis {
+        analysis_limited: false,
         symbols: symbol::extract_statements(&statements),
         semantic: sqfmt_lint::semantic::analyze_statements(source, &statements),
         lint: sqfmt_lint::analyze_statements_with_tokens(source, &statements, &lint_tokens),
@@ -155,7 +175,7 @@ pub fn document_symbols(source: &str) -> Vec<DocumentSymbol> {
 }
 
 pub fn owned_document_symbols(source: &str) -> Vec<OwnedDocumentSymbol> {
-    symbol::extract(source)
+    analyze_document(source).symbols
 }
 
 pub fn workspace_symbols(
@@ -198,7 +218,7 @@ pub fn offset_at(source: &str, position: Position) -> Option<usize> {
 }
 
 pub fn semantic_document(source: &str) -> SemanticDocument {
-    sqfmt_lint::semantic::analyze(source)
+    analyze_document(source).semantic
 }
 
 pub fn is_valid_identifier(value: &str) -> bool {
@@ -225,6 +245,41 @@ mod tests {
     };
     use crate::diagnostics;
     use tower_lsp_server::ls_types::{Diagnostic, DiagnosticSeverity, Position, SymbolKind, Uri};
+
+    #[test]
+    fn deep_inputs_are_diagnosed_before_recursive_analysis() {
+        for source in [
+            format!("local x={}1{}", "(".repeat(4000), ")".repeat(4000)),
+            format!("local x={}1", "!".repeat(8000)),
+            format!(
+                "void function F(){{{}1{}}}",
+                "{".repeat(4000),
+                "}".repeat(4000)
+            ),
+        ] {
+            let analysis = analyze_document(&source);
+            assert!(analysis.analysis_limited);
+            assert!(analysis.semantic.declarations.is_empty());
+            assert!(
+                analysis
+                    .syntax_diagnostics(&source)
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("nesting limit"))
+            );
+        }
+    }
+
+    #[test]
+    fn delimiters_inside_comments_and_strings_do_not_limit_analysis() {
+        let source = format!(
+            "// {}\nlocal text = \"{}\"\n",
+            "(".repeat(4000),
+            "!".repeat(8000)
+        );
+        let analysis = analyze_document(&source);
+        assert!(!analysis.analysis_limited);
+        assert!(analysis.syntax_diagnostics(&source).is_empty());
+    }
 
     fn semantic_diagnostics(source: &str) -> Vec<Diagnostic> {
         let uri = Uri::from_file_path("/project/test.nut").expect("absolute path");

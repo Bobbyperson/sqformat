@@ -140,3 +140,63 @@ fn nonexistent_directory_reports_a_read_error_and_fails() {
     let stderr = String::from_utf8(output.stderr).expect("sqformat emitted UTF-8 stderr");
     assert!(stderr.starts_with(&format!("{missing_directory}: ")));
 }
+
+#[test]
+fn same_file_named_twice_is_linted_once() {
+    let fixture = TempFixture::new();
+    fixture.write("rule.gnut", "void function Poll() { wait 0 }");
+
+    let result = fixture.run(&[
+        "--lint",
+        "--github-actions",
+        "--quiet",
+        ".",
+        "./rule.gnut",
+        "rule.gnut",
+    ]);
+
+    assert_eq!(stdout(&result).matches("[wait-zero]").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_symlink_cycles_are_not_followed() {
+    let fixture = TempFixture::new();
+    fixture.write("rule.gnut", "void function Poll() { wait 0 }");
+    fs::create_dir_all(fixture.path.join("sub")).expect("create fixture subdirectory");
+    std::os::unix::fs::symlink("..", fixture.path.join("sub/loop")).expect("create symlink");
+
+    let result = fixture.run(&["--lint", "--github-actions", "--quiet", "."]);
+
+    assert_eq!(stdout(&result).matches("[wait-zero]").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_directories_are_linted() {
+    let fixture = TempFixture::new();
+    fixture.write("linked-mod/rule.gnut", "void function Poll() { wait 0 }");
+    fs::create_dir_all(fixture.path.join("project")).expect("create project directory");
+    std::os::unix::fs::symlink("../linked-mod", fixture.path.join("project/mod"))
+        .expect("create symlink");
+
+    let result = fixture.run(&["--lint", "--github-actions", "--quiet", "project"]);
+
+    assert_eq!(stdout(&result).matches("[wait-zero]").count(), 1);
+}
+
+#[test]
+fn unknown_config_rules_are_warned_about() {
+    let fixture = TempFixture::new();
+    fixture.write(
+        ".sqformat.toml",
+        "[lint]\nextend-ignore = [\"wait-zeroo\"]\n",
+    );
+    fixture.write("rule.gnut", "void function Poll() { wait 0 }");
+
+    let output = fixture.run(&["--lint", "--quiet", "rule.gnut"]);
+
+    let stderr = String::from_utf8(output.stderr).expect("sqformat emitted UTF-8 stderr");
+    assert!(stderr.contains("warning: unknown lint rule `wait-zeroo` in config"));
+    assert!(stderr.contains("[wait-zero]"));
+}

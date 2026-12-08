@@ -225,18 +225,99 @@ enum Directive {
     EndIf,
 }
 
+/// Whether two offsets lie in different branches of one directive chain, so the code at them is
+/// never compiled together.
+pub fn branches_exclusive(spans: &[BranchSpan], left: usize, right: usize) -> bool {
+    let path_at = |offset: usize| {
+        spans
+            .iter()
+            .find(|span| span.range.contains(&offset))
+            .map_or(&[][..], |span| span.path.as_slice())
+    };
+    let (left, right) = (path_at(left), path_at(right));
+    left.iter().any(|(left_chain, left_branch)| {
+        right.iter().any(|(right_chain, right_branch)| {
+            left_chain == right_chain && left_branch != right_branch
+        })
+    })
+}
+
+/// Whether code at two offsets can be compiled into the same VM: their VM targets overlap and they
+/// are not in different branches of one directive chain.
+pub fn could_coexist(
+    conditions: &[ConditionalSpan],
+    branches: &[BranchSpan],
+    left: usize,
+    right: usize,
+) -> bool {
+    targets_at(conditions, left).compatible_with(targets_at(conditions, right))
+        && !branches_exclusive(branches, left, right)
+}
+
+/// The source with every region no VM compiles (such as `#if 0`, or the `#else` of `#if 1`)
+/// replaced by spaces. Line breaks are kept, so offsets and line numbers are unchanged.
+pub fn mask_dead_code(source: &str) -> std::borrow::Cow<'_, str> {
+    let dead = conditional_spans(source)
+        .into_iter()
+        .filter(|span| span.targets == VmTargets::NONE)
+        .map(|span| span.range)
+        .collect::<Vec<_>>();
+    if dead.is_empty() {
+        return std::borrow::Cow::Borrowed(source);
+    }
+    let mut masked = source.as_bytes().to_vec();
+    for range in dead {
+        for byte in &mut masked[range] {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+    }
+    // Every span is made of whole lines, so no multi-byte character is split.
+    std::borrow::Cow::Owned(String::from_utf8(masked).expect("masking keeps UTF-8 boundaries"))
+}
+
 fn parse_directive(rest: &str) -> Option<Directive> {
     let (word, condition) = match rest.find(|character: char| !character.is_alphanumeric()) {
         Some(index) => rest.split_at(index),
         None => (rest, ""),
     };
-    let condition = condition.trim().to_string();
+    let condition = strip_directive_comments(condition).trim().to_string();
     match word {
         "if" | "ifdef" => Some(Directive::If(condition)),
         "elseif" | "elif" => Some(Directive::ElseIf(condition)),
         "else" => Some(Directive::Else),
         "endif" => Some(Directive::EndIf),
         _ => None,
+    }
+}
+
+/// The condition text without `//` and `/* */` comments, such as `#if SERVER // note`.
+fn strip_directive_comments(condition: &str) -> String {
+    let mut stripped = String::new();
+    let mut rest = condition;
+    loop {
+        let line_comment = rest.find("//");
+        let block_comment = rest.find("/*");
+        match (line_comment, block_comment) {
+            (Some(line), block) if block.is_none_or(|block| line < block) => {
+                stripped.push_str(&rest[..line]);
+                return stripped;
+            }
+            (_, Some(block)) => {
+                stripped.push_str(&rest[..block]);
+                stripped.push(' ');
+                match rest[block + 2..].find("*/") {
+                    Some(end) => rest = &rest[block + 2 + end + 2..],
+                    None => return stripped,
+                }
+            }
+            (None, None) => {
+                stripped.push_str(rest);
+                return stripped;
+            }
+            (Some(_), None) => unreachable!("handled by the first arm"),
+        }
     }
 }
 
@@ -279,7 +360,7 @@ enum Tri {
 }
 
 fn possible_targets(condition: &str) -> VmTargets {
-    evaluate_targets(condition, |value| value != Tri::False)
+    evaluate_targets(condition, VmTargets::ALL, |value| value != Tri::False)
 }
 
 /// The VMs a condition such as a manifest `RunOn` expression permits.
@@ -287,13 +368,15 @@ pub fn condition_targets(condition: &str) -> VmTargets {
     possible_targets(condition)
 }
 
+/// The VMs in which the condition certainly holds. A condition that cannot be parsed certainly
+/// holds nowhere, so the branches after it stay reachable.
 fn certain_targets(condition: &str) -> VmTargets {
-    evaluate_targets(condition, |value| value == Tri::True)
+    evaluate_targets(condition, VmTargets::NONE, |value| value == Tri::True)
 }
 
-fn evaluate_targets(condition: &str, keep: impl Fn(Tri) -> bool) -> VmTargets {
+fn evaluate_targets(condition: &str, unparsed: VmTargets, keep: impl Fn(Tri) -> bool) -> VmTargets {
     let Some(expression) = parse_condition(condition) else {
-        return VmTargets::ALL;
+        return unparsed;
     };
     VmTargets::each()
         .into_iter()
@@ -302,6 +385,7 @@ fn evaluate_targets(condition: &str, keep: impl Fn(Tri) -> bool) -> VmTargets {
 }
 
 enum Condition {
+    Constant(bool),
     Name(String),
     Not(Box<Condition>),
     And(Box<Condition>, Box<Condition>),
@@ -311,6 +395,7 @@ enum Condition {
 impl Condition {
     fn evaluate(&self, vm: VmTargets) -> Tri {
         match self {
+            Condition::Constant(value) => truth(*value),
             Condition::Name(name) => match name.as_str() {
                 "SERVER" => truth(vm == VmTargets::SERVER),
                 "CLIENT" => truth(vm == VmTargets::CLIENT),
@@ -424,6 +509,10 @@ impl ConditionParser<'_> {
             let inner = self.or()?;
             (self.peek() == Some(")")).then(|| self.index += 1)?;
             return Some(inner);
+        }
+        if let Ok(value) = token.parse::<i64>() {
+            self.index += 1;
+            return Some(Condition::Constant(value != 0));
         }
         if !token.chars().next()?.is_alphabetic() && !token.starts_with('_') {
             return None;

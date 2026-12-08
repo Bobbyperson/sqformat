@@ -54,26 +54,6 @@ impl OwnedDocumentSymbol {
     }
 }
 
-pub(crate) fn extract(source: &str) -> Vec<OwnedDocumentSymbol> {
-    let Ok(tokenization) =
-        sqparse::tokenize_partial_with_error_limit(source, sqparse::Flavor::SquirrelRespawn, 0)
-    else {
-        return Vec::new();
-    };
-    let mut symbols = Vec::new();
-    for region in &tokenization.regions {
-        let partial = sqparse::parse_partial(&region.tokens, sqparse::Flavor::SquirrelRespawn);
-        for parsed in partial
-            .statements
-            .iter()
-            .filter(|parsed| region.is_trusted_statement_end(parsed.token_range.end))
-        {
-            symbols.extend(symbols_for_statement(&parsed.statement));
-        }
-    }
-    symbols
-}
-
 /// Symbols for statements a caller already recovered, so one tokenization and parse can serve
 /// diagnostics, symbols, semantics, and tokens together.
 pub(crate) fn extract_statements(statements: &[&Statement<'_>]) -> Vec<OwnedDocumentSymbol> {

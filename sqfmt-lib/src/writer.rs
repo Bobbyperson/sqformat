@@ -1,4 +1,5 @@
 use crate::config::Format;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -41,6 +42,8 @@ pub struct Writer {
     format: Arc<Format>,
     store: Arc<WriterStore>,
     config: WriteConfig,
+    required_separators: Arc<HashSet<usize>>,
+    line_ending: &'static str,
 }
 
 impl Writer {
@@ -48,6 +51,8 @@ impl Writer {
         let remaining_columns = format.column_limit as isize;
         Writer {
             format,
+            required_separators: Arc::default(),
+            line_ending: "\n",
             store: Arc::new(WriterStore {
                 lines: im::Vector::new(),
                 current_line: String::new(),
@@ -66,6 +71,20 @@ impl Writer {
 
     pub fn format(&self) -> &Format {
         self.format.as_ref()
+    }
+
+    pub fn with_source_layout(
+        mut self,
+        required_separators: HashSet<usize>,
+        line_ending: &'static str,
+    ) -> Self {
+        self.required_separators = Arc::new(required_separators);
+        self.line_ending = line_ending;
+        self
+    }
+
+    pub fn needs_separator(&self, offset: usize) -> bool {
+        self.required_separators.contains(&offset)
     }
 
     pub fn remaining_columns(&self) -> usize {
@@ -319,7 +338,13 @@ impl std::fmt::Display for Writer {
             } else {
                 f.write_str(line.text.trim_end())?;
             }
-            f.write_str("\n")?;
+            // Literal lines already contain their original CR, if any. Only generated
+            // line breaks follow the file's dominant ending; string values stay byte-exact.
+            f.write_str(if line.preserve_trailing {
+                "\n"
+            } else {
+                self.line_ending
+            })?;
         }
         f.write_str(self.store.current_line.trim_end())
     }

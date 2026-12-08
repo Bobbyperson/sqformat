@@ -1,16 +1,17 @@
 use crate::combinators::{
     alt, empty_line, flat_mode, format, indented, iter, new_line, opt, pair, single_line, space,
-    tuple,
+    tag, tuple,
 };
 use crate::expression::{expression, function_definition, table_expression};
-use crate::shared::identifier;
+use crate::shared::{identifier, optional_separator};
 use crate::token::{
-    discard_token, token, token_before_lines_only, token_ignoring_blank_lines,
+    discard_token, empty_delimited, token, token_before_lines_only, token_ignoring_blank_lines,
     token_without_before_lines,
 };
 use crate::type_format::type_format;
 use crate::writer::Writer;
 use sqparse::ast::*;
+use sqparse::token::Token;
 
 pub fn program<'s>(prog: &'s Program<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
@@ -25,8 +26,12 @@ pub fn program<'s>(prog: &'s Program<'s>) -> impl FnOnce(Writer) -> Option<Write
 
 fn statement<'s>(stmt: &'s Statement<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
+        if ends_with_empty_body(&stmt.ty) {
+            // The `;` is the innermost empty body, so it is printed there.
+            return trailing_statement_type(&stmt.ty, stmt.semicolon)(i);
+        }
         let i = statement_type(&stmt.ty)(i)?;
-        let i = opt(stmt.semicolon, |t| discard_token(t))(i)?;
+        let i = optional_separator(false, stmt.semicolon, ";")(i)?;
         Some(i)
     }
 }
@@ -35,12 +40,12 @@ fn statement_type<'s>(ty: &'s StatementType<'s>) -> impl FnOnce(Writer) -> Optio
     move |i| match ty {
         StatementType::Empty(s) => opt(s.empty, token)(i),
         StatementType::Block(s) => block_statement(s)(i),
-        StatementType::If(s) => if_statement(s)(i),
-        StatementType::While(s) => while_statement(s)(i),
+        StatementType::If(s) => if_statement(s, None)(i),
+        StatementType::While(s) => while_statement(s, None)(i),
         StatementType::DoWhile(s) => do_while_statement(s)(i),
         StatementType::Switch(s) => switch_statement(s)(i),
-        StatementType::For(s) => for_statement(s)(i),
-        StatementType::Foreach(s) => foreach_statement(s)(i),
+        StatementType::For(s) => for_statement(s, None)(i),
+        StatementType::Foreach(s) => foreach_statement(s, None)(i),
         StatementType::Break(s) => token(s.break_)(i),
         StatementType::Continue(s) => token(s.continue_)(i),
         StatementType::Return(s) => return_statement(s)(i),
@@ -80,8 +85,59 @@ fn statement_type<'s>(ty: &'s StatementType<'s>) -> impl FnOnce(Writer) -> Optio
     }
 }
 
+/// Whether a statement ends in a control-flow body that is just `;`. The parser
+/// attaches that `;` to the enclosing statement rather than to the body.
+fn ends_with_empty_body(ty: &StatementType) -> bool {
+    let body = match ty {
+        StatementType::If(s) => match &s.ty {
+            IfStatementType::NoElse { body } => body.as_ref(),
+            IfStatementType::Else { else_body, .. } => else_body.as_ref(),
+        },
+        StatementType::While(s) => s.body.as_ref(),
+        StatementType::For(s) => s.body.as_ref(),
+        StatementType::Foreach(s) => s.body.as_ref(),
+        _ => return false,
+    };
+    matches!(body, StatementType::Empty(_)) || ends_with_empty_body(body)
+}
+
+/// Formats a statement that [`ends_with_empty_body`], printing `semicolon` as that body.
+fn trailing_statement_type<'s>(
+    ty: &'s StatementType<'s>,
+    semicolon: Option<&'s Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+    move |i| match ty {
+        StatementType::If(s) => if_statement(s, semicolon)(i),
+        StatementType::While(s) => while_statement(s, semicolon)(i),
+        StatementType::For(s) => for_statement(s, semicolon)(i),
+        StatementType::Foreach(s) => foreach_statement(s, semicolon)(i),
+        _ => statement_type(ty)(i),
+    }
+}
+
+/// Formats a control-flow body (the part after `if (...)`, `while (...)`, etc.).
+/// `semicolon` is the `;` that ends the statement, if the parser attached it to an
+/// enclosing statement. A `;` body is kept as an indented `;`, since dropping it
+/// changes the meaning of the code (or stops it from compiling). Without its token,
+/// for example in a function or `catch` body, an empty body becomes an empty block.
+fn control_body<'s>(
+    body: &'s StatementType<'s>,
+    semicolon: Option<&'s Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+    move |i| match (body, semicolon) {
+        (StatementType::Empty(s), Some(semicolon)) => {
+            let i = opt(s.empty, token)(i)?;
+            indented(pair(empty_line, token(semicolon)))(i)
+        }
+        (_, Some(_)) if ends_with_empty_body(body) => {
+            indented(pair(empty_line, trailing_statement_type(body, semicolon)))(i)
+        }
+        _ => statement_type_body(body)(i),
+    }
+}
+
 /// Formats a statement body (the part after `if (...)`, `while (...)`, etc.)
-/// This wraps it in a block if it's not already one.
+/// Empty bodies become empty Allman blocks; other single statements stay unbraced.
 pub fn statement_type_body<'s>(
     body: &'s StatementType<'s>,
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
@@ -90,7 +146,13 @@ pub fn statement_type_body<'s>(
             // Allman style: brace on new line
             pair(empty_line, block_statement(b))(i)
         }
-        StatementType::Empty(s) => opt(s.empty, token)(i),
+        StatementType::Empty(s) => tuple((
+            opt(s.empty, token),
+            empty_line,
+            tag("{"),
+            empty_line,
+            tag("}"),
+        ))(i),
         _ => {
             // Single-statement body: indent on next line
             indented(pair(empty_line, statement_type(body)))(i)
@@ -101,20 +163,7 @@ pub fn statement_type_body<'s>(
 fn block_statement<'s>(stmt: &'s BlockStatement<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         if stmt.statements.is_empty() {
-            let close_has_comments = stmt
-                .close
-                .before_lines
-                .iter()
-                .any(|l| !l.comments.is_empty());
-            if close_has_comments {
-                let i = token(stmt.open)(i)?;
-                let i = indented(token_before_lines_only(stmt.close))(i)?;
-                let i = empty_line(i)?;
-                return token_without_before_lines(stmt.close)(i);
-            }
-            let i = token(stmt.open)(i)?;
-            let i = empty_line(i)?;
-            return token_ignoring_blank_lines(stmt.close)(i);
+            return empty_delimited(stmt.open, stmt.close, false)(i);
         }
         let i = token(stmt.open)(i)?;
         let i = indented(|i| {
@@ -132,7 +181,10 @@ fn block_statement<'s>(stmt: &'s BlockStatement<'s>) -> impl FnOnce(Writer) -> O
     }
 }
 
-fn if_statement<'s>(stmt: &'s IfStatement<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+fn if_statement<'s>(
+    stmt: &'s IfStatement<'s>,
+    semicolon: Option<&'s Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         let i = tuple((token(stmt.if_), space, token(stmt.open)))(i)?;
         let i = alt(
@@ -148,7 +200,7 @@ fn if_statement<'s>(stmt: &'s IfStatement<'s>) -> impl FnOnce(Writer) -> Option<
         )(i)?;
         let i = token(stmt.close)(i)?;
         match &stmt.ty {
-            IfStatementType::NoElse { body } => statement_type_body(body)(i),
+            IfStatementType::NoElse { body } => control_body(body, semicolon)(i),
             IfStatementType::Else {
                 body,
                 else_,
@@ -160,9 +212,9 @@ fn if_statement<'s>(stmt: &'s IfStatement<'s>) -> impl FnOnce(Writer) -> Option<
                 match else_body.as_ref() {
                     StatementType::If(if_stmt) => {
                         let i = space(i)?;
-                        if_statement(if_stmt)(i)
+                        if_statement(if_stmt, semicolon)(i)
                     }
-                    _ => statement_type_body(else_body)(i),
+                    _ => control_body(else_body, semicolon)(i),
                 }
             }
         }
@@ -179,6 +231,10 @@ fn statement_type_body_for_else<'s>(
             let i = block_statement(b)(i)?;
             opt(body.semicolon, |t| discard_token(t))(i)
         }
+        StatementType::Empty(_) => {
+            let i = control_body(&body.ty, body.semicolon)(i)?;
+            empty_line(i)
+        }
         _ => {
             let i = indented(pair(empty_line, statement(body)))(i)?;
             empty_line(i)
@@ -186,7 +242,10 @@ fn statement_type_body_for_else<'s>(
     }
 }
 
-fn while_statement<'s>(stmt: &'s WhileStatement<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+fn while_statement<'s>(
+    stmt: &'s WhileStatement<'s>,
+    semicolon: Option<&'s Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         let i = tuple((token(stmt.while_), space, token(stmt.open)))(i)?;
         let i = alt(
@@ -201,7 +260,7 @@ fn while_statement<'s>(stmt: &'s WhileStatement<'s>) -> impl FnOnce(Writer) -> O
             )),
         )(i)?;
         let i = token(stmt.close)(i)?;
-        statement_type_body(&stmt.body)(i)
+        control_body(&stmt.body, semicolon)(i)
     }
 }
 
@@ -215,6 +274,10 @@ fn do_while_statement<'s>(
                 let i = empty_line(i)?;
                 let i = block_statement(b)(i)?;
                 opt(stmt.body.semicolon, |t| discard_token(t))(i)?
+            }
+            StatementType::Empty(_) => {
+                let i = control_body(&stmt.body.ty, stmt.body.semicolon)(i)?;
+                empty_line(i)?
             }
             _ => {
                 let i = indented(pair(empty_line, statement(&stmt.body)))(i)?;
@@ -315,7 +378,10 @@ fn switch_statement<'s>(
     }
 }
 
-fn for_statement<'s>(stmt: &'s ForStatement<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+fn for_statement<'s>(
+    stmt: &'s ForStatement<'s>,
+    semicolon: Option<&'s Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         let i = tuple((
             token(stmt.for_),
@@ -337,12 +403,13 @@ fn for_statement<'s>(stmt: &'s ForStatement<'s>) -> impl FnOnce(Writer) -> Optio
         let i = opt(stmt.increment.as_deref(), expression)(i)?;
         let i = format(|f| f.spaces_in_expr_brackets, space)(i)?;
         let i = token(stmt.close)(i)?;
-        statement_type_body(&stmt.body)(i)
+        control_body(&stmt.body, semicolon)(i)
     }
 }
 
 fn foreach_statement<'s>(
     stmt: &'s ForeachStatement<'s>,
+    semicolon: Option<&'s Token<'s>>,
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         let i = tuple((
@@ -364,7 +431,7 @@ fn foreach_statement<'s>(
         let i = tuple((space, token(stmt.in_), space, expression(&stmt.array)))(i)?;
         let i = format(|f| f.spaces_in_expr_brackets, space)(i)?;
         let i = token(stmt.close)(i)?;
-        statement_type_body(&stmt.body)(i)
+        control_body(&stmt.body, semicolon)(i)
     }
 }
 
@@ -475,10 +542,10 @@ pub fn class_definition<'s>(
             tuple((token(ext.extends), space, expression(&ext.name)))
         })(i)?;
         let i = empty_line(i)?;
-        let i = token(def.open)(i)?;
         if def.members.is_empty() {
-            return token(def.close)(i);
+            return empty_delimited(def.open, def.close, false)(i);
         }
+        let i = token(def.open)(i)?;
         let i = indented(|i| {
             iter(def.members.iter().map(|member| {
                 move |i: Writer| {
@@ -488,7 +555,7 @@ pub fn class_definition<'s>(
                     })(i)?;
                     let i = opt(member.static_, |t| pair(token(t), space))(i)?;
                     let i = slot(&member.slot)(i)?;
-                    opt(member.semicolon, |t| discard_token(t))(i)
+                    optional_separator(false, member.semicolon, ";")(i)
                 }
             }))(i)
         })(i)?;
@@ -597,10 +664,10 @@ fn enum_definition_statement<'s>(
     move |i| {
         let i = tuple((token(stmt.enum_), space, identifier(&stmt.name)))(i)?;
         let i = empty_line(i)?;
-        let i = token(stmt.open)(i)?;
         if stmt.entries.is_empty() {
-            return token(stmt.close)(i);
+            return empty_delimited(stmt.open, stmt.close, false)(i);
         }
+        let i = token(stmt.open)(i)?;
         let i = indented(|i| {
             iter(stmt.entries.iter().map(|entry| {
                 move |i: Writer| {
@@ -637,10 +704,10 @@ pub fn struct_definition<'s>(
     def: &'s StructDefinition<'s>,
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
-        let i = token(def.open)(i)?;
         if def.properties.is_empty() {
-            return token(def.close)(i);
+            return empty_delimited(def.open, def.close, false)(i);
         }
+        let i = token(def.open)(i)?;
         let i = indented(|i| {
             let i = iter(def.properties.iter().map(|prop| {
                 move |i: Writer| {

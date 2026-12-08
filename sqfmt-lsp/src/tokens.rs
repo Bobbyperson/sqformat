@@ -5,7 +5,7 @@
 //! file does not declare. Code the file's VM cannot reach is reported as comment tokens so themes
 //! dim it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range as ByteRange;
 
 use tower_lsp_server::ls_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType};
@@ -284,13 +284,40 @@ fn encode(source: &str, raw: Vec<(ByteRange<usize>, u32, u32)>) -> Vec<SemanticT
     let mut previous_line = 0;
     let mut previous_start = 0;
     let mut previous_end = 0;
+    // Map only requested endpoints, in one pass over the source. Keeping both endpoints
+    // avoids rescanning even when a discarded multiline token overlaps later raw ranges.
+    let boundary = |offset: usize| {
+        let mut offset = offset.min(source.len());
+        while !source.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        offset
+    };
+    let endpoints = raw
+        .iter()
+        .flat_map(|(range, _, _)| [boundary(range.start), boundary(range.end)])
+        .collect::<HashSet<_>>();
+    let mut positions = HashMap::with_capacity(endpoints.len());
+    let mut position = tower_lsp_server::ls_types::Position::new(0, 0);
+    for (offset, character) in source.char_indices() {
+        if endpoints.contains(&offset) {
+            positions.insert(offset, position);
+        }
+        if character == '\n' {
+            position.line += 1;
+            position.character = 0;
+        } else {
+            position.character += character.len_utf16() as u32;
+        }
+    }
+    positions.insert(source.len(), position);
     for (range, token_type, token_modifiers_bitset) in raw {
         // Overlapping or multi-line tokens are not representable.
         if range.start < previous_end {
             continue;
         }
-        let start = crate::position_at(source, range.start);
-        let end = crate::position_at(source, range.end);
+        let start = positions[&boundary(range.start)];
+        let end = positions[&boundary(range.end)];
         if start.line != end.line || end.character <= start.character {
             continue;
         }
@@ -318,6 +345,74 @@ fn encode(source: &str, raw: Vec<(ByteRange<usize>, u32, u32)>) -> Vec<SemanticT
 mod tests {
     use super::*;
     use crate::analyze_document;
+
+    #[test]
+    fn linear_encoder_matches_reference_with_unicode_crlf_and_overlaps() {
+        fn reference(source: &str, raw: &[(ByteRange<usize>, u32, u32)]) -> Vec<SemanticToken> {
+            let mut result = Vec::new();
+            let (mut line, mut column, mut previous_end) = (0, 0, 0);
+            for (range, kind, modifiers) in raw {
+                if range.start < previous_end {
+                    continue;
+                }
+                let start = crate::position_at(source, range.start);
+                let end = crate::position_at(source, range.end);
+                if start.line != end.line || end.character <= start.character {
+                    continue;
+                }
+                result.push(SemanticToken {
+                    delta_line: start.line - line,
+                    delta_start: if start.line == line {
+                        start.character - column
+                    } else {
+                        start.character
+                    },
+                    length: end.character - start.character,
+                    token_type: *kind,
+                    token_modifiers_bitset: *modifiers,
+                });
+                line = start.line;
+                column = start.character;
+                previous_end = range.end;
+            }
+            result
+        }
+        let mut seed = 7u64;
+        let mut random = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for _ in 0..100 {
+            let mut source = String::from("😀\r\nç");
+            for _ in 0..200 {
+                source.push(['a', ' ', '😀', 'ç', '\r', '\n'][random() % 6]);
+            }
+            let mut boundaries = source
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .collect::<Vec<_>>();
+            boundaries.push(source.len());
+            let mut raw = (0..100)
+                .map(|_| {
+                    let a = boundaries[random() % boundaries.len()];
+                    let b = boundaries[random() % boundaries.len()];
+                    (
+                        a.min(b)..a.max(b),
+                        (random() % TOKEN_TYPES.len()) as u32,
+                        (random() % 4) as u32,
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Also exercise short tokens, not just discarded multiline ranges.
+            raw.extend(
+                source
+                    .char_indices()
+                    .map(|(offset, character)| (offset..offset + character.len_utf8(), NUMBER, 0)),
+            );
+            raw.sort_by_key(|(range, _, _)| range.start);
+            assert_eq!(encode(&source, raw.clone()), reference(&source, &raw));
+        }
+    }
 
     fn tokens(source: &str, targets: VmTargets) -> Vec<SemanticToken> {
         let analysis = analyze_document(source);
