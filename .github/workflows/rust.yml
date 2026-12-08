@@ -54,17 +54,31 @@ jobs:
         run: |
           failed=0
           count=0
-          for f in $(find NorthstarMods -name '*.nut' -o -name '*.gnut'); do
-            [ -f "$f" ] || continue
-            pass1=$(./target/release/sqformat "$f" 2>/dev/null) || continue
-            pass2=$(echo "$pass1" | ./target/release/sqformat 2>/dev/null) || continue
-            count=$((count + 1))
-            if [ "$pass1" != "$pass2" ]; then
-              echo "FAIL: $f is not idempotent"
-              diff <(echo "$pass1") <(echo "$pass2") | head -20
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          while IFS= read -r -d '' f; do
+            if ! ./target/release/sqformat "$f" > "$scratch/pass1.nut"; then
+              echo "FAIL: first pass failed: $f"
+              failed=1
+              continue
+            fi
+            # Explicitly validate the generated source with the strict formatter parser.
+            if ! ./target/release/sqformat --check "$scratch/pass1.nut" > /dev/null; then
+              echo "FAIL: first-pass output is invalid or unstable: $f"
               failed=1
             fi
-          done
+            if ! ./target/release/sqformat "$scratch/pass1.nut" > "$scratch/pass2.nut"; then
+              echo "FAIL: second pass failed: $f"
+              failed=1
+              continue
+            fi
+            count=$((count + 1))
+            if ! cmp -s "$scratch/pass1.nut" "$scratch/pass2.nut"; then
+              echo "FAIL: $f is not idempotent"
+              diff -u "$scratch/pass1.nut" "$scratch/pass2.nut" | head -20 || true
+              failed=1
+            fi
+          done < <(find NorthstarMods -type f \( -name '*.nut' -o -name '*.gnut' \) -print0)
           if [ "$failed" -eq 1 ]; then
             exit 1
           fi

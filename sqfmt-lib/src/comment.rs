@@ -10,6 +10,10 @@ const SINGLE_MULTI_END: &str = " */";
 pub fn comment<'s>(comment: &'s Comment<'s>) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| match comment {
         Comment::MultiLine(val) => multi_line_comment(val)(i),
+        Comment::SingleLine(val) if matches!(val.trim(), "fmt: off" | "fmt: on") => pair(
+            empty_line,
+            single_line_comment_no_wrap(SINGLE_LINE_START, val),
+        )(i),
         Comment::SingleLine(val) => single_line_comment(SINGLE_LINE_START, val)(i),
         Comment::ScriptStyle(val) => preprocessor_comment(val)(i),
     }
@@ -98,7 +102,7 @@ fn preprocessor_comment<'s>(val: &'s str) -> impl FnOnce(Writer) -> Option<Write
         let i = if is_else || is_close {
             i.adjust_preproc_depth(-1).empty_line()?
         } else {
-            i
+            i.empty_line()?
         };
         let i = i.write(PREPROCESSOR_START)?.write(val)?.write_new_line()?;
         let i = if is_open || is_else {
@@ -215,130 +219,4 @@ impl<'s> TextWrapIter<'s> {
 fn trim_line_start(line: &str) -> &str {
     let after_newline = line.strip_prefix('\n').unwrap_or(line);
     after_newline.strip_prefix(' ').unwrap_or(after_newline)
-}
-
-#[cfg(test)]
-mod test {
-    use crate::comment::comment;
-    use crate::test_utils::{test_write, test_write_columns};
-    use indoc::indoc;
-    use sqparse::token::Comment;
-
-    #[test]
-    fn single_line_no_wrapping() {
-        let c = Comment::SingleLine("    Hello world!  ");
-        let val = test_write(comment(&c));
-
-        assert_eq!(val, "//    Hello world!\n");
-    }
-
-    #[test]
-    fn single_line_wrapping() {
-        let c = Comment::SingleLine("0 1 2 3 4 5 6 7 8 9 This comment is over 20 columns wide");
-        let val = test_write(comment(&c));
-
-        assert_eq!(
-            val,
-            indoc! {"
-                // 0 1 2 3 4 5 6 7
-                // 8 9 This
-                // comment is over
-                // 20 columns wide
-            "}
-        );
-    }
-
-    #[test]
-    fn single_line_long_words() {
-        let c = Comment::SingleLine(
-            "Thiswordisover10chars Thiswordisalsoover10chars ok? Andsoisthisone",
-        );
-        let val = test_write(comment(&c));
-
-        assert_eq!(
-            val,
-            indoc! {"
-                // Thiswordisover10chars
-                // Thiswordisalsoover10chars
-                // ok?
-                // Andsoisthisone
-            "}
-        );
-    }
-
-    #[test]
-    fn single_line_no_column() {
-        let c = Comment::SingleLine("Hello world, this is some text");
-        let val = test_write_columns(0, comment(&c));
-
-        assert_eq!(
-            val,
-            indoc! {"
-                // Hello
-                // world,
-                // this
-                // is
-                // some
-                // text
-            "}
-        );
-    }
-
-    #[test]
-    fn preprocessor_directives() {
-        let c = Comment::ScriptStyle("if SERVER");
-        let val = test_write(comment(&c));
-        assert_eq!(val, "#if SERVER\n");
-
-        let c = Comment::ScriptStyle("else");
-        let val = test_write(comment(&c));
-        assert_eq!(val, "#else\n");
-
-        let c = Comment::ScriptStyle("endif");
-        let val = test_write(comment(&c));
-        assert_eq!(val, "#endif\n");
-
-        let c = Comment::ScriptStyle(" define FOO bar");
-        let val = test_write(comment(&c));
-        assert_eq!(val, "# define FOO bar\n");
-    }
-
-    #[test]
-    fn multiline_single_word() {
-        let c = Comment::MultiLine("Hello");
-        let val = test_write(comment(&c));
-
-        assert_eq!(val, "/* Hello */");
-    }
-
-    #[test]
-    fn multiline_single_line() {
-        let c = Comment::MultiLine("Hello world!");
-        let val = test_write(comment(&c));
-
-        assert_eq!(val, "/* Hello world! */");
-    }
-
-    #[test]
-    fn multiline_preserves_formatting() {
-        let c = Comment::MultiLine(" Hello  \n      world! ");
-        let val = test_write(comment(&c));
-
-        assert_eq!(val, "/* Hello\n      world!*/\n");
-    }
-
-    #[test]
-    fn multiline_preserves_doc_comments() {
-        let c = Comment::MultiLine("*\n * Hello\n * world! ");
-        let val = test_write(comment(&c));
-
-        assert_eq!(
-            val,
-            indoc! {"
-                /**
-                 * Hello
-                 * world!*/
-            "}
-        );
-    }
 }

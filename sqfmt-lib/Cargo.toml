@@ -1,6 +1,6 @@
 [package]
 name = "sqfmt-lib"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -9,5 +9,7 @@ indoc = "2"
 
 [dependencies]
 im = "15.0"
+serde = { version = "1", features = ["derive"] }
+toml = "1.1.2"
 lexical = "7.0.5"
-sqparse = { git = "https://github.com/Bobbyperson/sqparse.git", tag = "v0.4.2" }
+sqparse = { git = "https://github.com/Bobbyperson/sqparse.git", tag = "v0.6.0" }

@@ -4,9 +4,7 @@ use crate::combinators::{
 };
 use crate::operator::{binary_operator, postfix_operator, prefix_needs_space, prefix_operator};
 use crate::shared::{identifier, optional_separator, token_or_tag};
-use crate::token::{
-    discard_token, token, token_ignoring_blank_lines, token_trailing, token_without_trailing,
-};
+use crate::token::{discard_token, empty_delimited, token, token_trailing, token_without_trailing};
 use crate::type_format::type_format;
 use crate::writer::Writer;
 use sqparse::ast::{
@@ -110,7 +108,13 @@ fn expression_without_parens<'s>(
             }),
         )(i),
         Expression::Prefix(p) => {
-            if prefix_needs_space(&p.operator) {
+            use sqparse::ast::PrefixOperator::{Decrement, Increment, Negate};
+            let same_sign = matches!((&p.operator, p.value.as_ref()),
+                (Negate(_) | Decrement(_), Expression::Prefix(inner))
+                    if matches!(inner.operator, Negate(_) | Decrement(_)))
+                || matches!((&p.operator, p.value.as_ref()),
+                    (Increment(_), Expression::Prefix(inner)) if matches!(inner.operator, Increment(_)));
+            if prefix_needs_space(&p.operator) || same_sign {
                 tuple((prefix_operator(&p.operator), space, expression(&p.value)))(i)
             } else {
                 pair(prefix_operator(&p.operator), expression(&p.value))(i)
@@ -167,7 +171,7 @@ pub fn table_expression<'s>(
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         if expr.slots.is_empty() && expr.spread.is_none() {
-            return tuple((token(expr.open), token_ignoring_blank_lines(expr.close)))(i);
+            return empty_delimited(expr.open, expr.close, true)(i);
         }
         alt(
             single_line(table_expression_single_line(expr)),
@@ -254,7 +258,7 @@ fn array_expression<'s>(
 ) -> impl FnOnce(Writer) -> Option<Writer> + 's {
     move |i| {
         if expr.values.is_empty() && expr.spread.is_none() {
-            return tuple((token(expr.open), token(expr.close)))(i);
+            return empty_delimited(expr.open, expr.close, true)(i);
         }
         alt(
             // Single-line: format content inside single_line, but emit the close
@@ -368,10 +372,13 @@ fn property_expression<'s>(
                 sqparse::ast::MethodIdentifier::Constructor(tok) => token(tok)(w),
             }
         };
+        let numeric_base = matches!(expr.base.as_ref(), Expression::Literal(literal)
+            if matches!(literal.literal, sqparse::token::LiteralToken::Int(..) | sqparse::token::LiteralToken::Float(_)));
 
         alt(
             single_line(tuple((
                 expression(&expr.base),
+                cond(numeric_base, space),
                 token(expr.dot),
                 property_writer,
             ))),
@@ -384,7 +391,8 @@ fn property_expression<'s>(
                     // on the property doesn't cause single_line to fail. Emit trailing after.
                     |w: Writer| {
                         let w = single_line(tuple((
-                            token_without_trailing(expr.dot),
+                            cond(numeric_base, space),
+                            token(expr.dot),
                             token_without_trailing(property_token),
                         )))(w)?;
                         w.with_allow_newlines(token_trailing(property_token))
@@ -461,7 +469,7 @@ fn call_expression<'s>(expr: &'s CallExpression<'s>) -> impl FnOnce(Writer) -> O
                     i.with_allow_newlines(token_trailing(expr.close))
                 },
                 move |i| {
-                    let i = token_without_trailing(expr.open)(i)?;
+                    let i = token(expr.open)(i)?;
                     let i = indented(move |i| call_args_multi(&expr.arguments)(i))(i)?;
                     let i = empty_line(i)?;
                     token(expr.close)(i)
@@ -483,7 +491,7 @@ fn call_args_inline<'s>(
                 iter(rest.iter().map(|arg| {
                     tuple((expression(&arg.value), token_or_tag(arg.comma, ","), space))
                 }))(i)?;
-            expression(&last.value)(i)
+            pair(expression(&last.value), trailing_call_comma(last.comma))(i)
         } else {
             Some(i)
         }
@@ -502,11 +510,40 @@ fn call_args_multi<'s>(
                     token_or_tag(arg.comma, ","),
                 ))
             }))(i)?;
-            pair(empty_line, expression(&last.value))(i)
+            tuple((
+                empty_line,
+                expression(&last.value),
+                trailing_call_comma(last.comma),
+            ))(i)
         } else {
             Some(i)
         }
     }
+}
+
+fn trailing_call_comma<'s>(
+    comma: Option<&'s sqparse::token::Token<'s>>,
+) -> impl FnOnce(Writer) -> Option<Writer> + 's {
+    opt(comma, |comma| {
+        move |i| {
+            // Retaining a commented comma keeps its comments attached to the same syntactic
+            // boundary on the next parse (and at the same indent depth as its argument).
+            if !comma.comments.is_empty()
+                || comma
+                    .before_lines
+                    .iter()
+                    .any(|line| !line.comments.is_empty())
+                || comma
+                    .new_line
+                    .as_ref()
+                    .is_some_and(|line| !line.comments.is_empty())
+            {
+                token(comma)(i)
+            } else {
+                discard_token(comma)(i)
+            }
+        }
+    })
 }
 
 fn function_expression<'s>(
